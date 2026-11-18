@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CaptureFlow - Gestion Documentaire & Concurrence</title>
+    <link rel="stylesheet" href="style.css?v=2">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+</head>
+<body ondragover="handleGlobalDragOver(event)" ondragleave="handleGlobalDragLeave(event)" ondrop="handleGlobalDrop(event)">
+
+    <!-- OVERLAY GLISSER-DÉPOSER GLOBAL -->
+    <div class="global-drop-overlay" id="globalDropOverlay">
+        <div class="global-drop-box">
+            <span class="global-drop-icon">📂</span>
+            <h2>Déposez votre fichier ici pour l'importer</h2>
+            <p>Le document sera immédiatement soumis au pipeline concurrent (Multiprocessing & OCR)</p>
+        </div>
+    </div>
+
+    <div class="app-layout">
+        <!-- SIDEBAR GAUCHE -->
+        <aside class="sidebar">
+            <div class="sidebar-brand">
+                <span class="brand-box"></span>
+                <span class="brand-text">CaptureFlow</span>
+            </div>
+
+            <nav class="sidebar-nav">
+                <button class="nav-item" data-tab="dashboard" onclick="switchTab('dashboard')">
+                    <span class="nav-icon">📊</span>
+                    <span>Tableau de bord</span>
+                </button>
+                <button class="nav-item active" data-tab="documents" onclick="switchTab('documents')">
+                    <span class="nav-icon">📄</span>
+                    <span>Documents</span>
+                </button>
+                <button class="nav-item" data-tab="channels" onclick="switchTab('channels')">
+                    <span class="nav-icon">🔌</span>
+                    <span>Canaux</span>
+                </button>
+                <button class="nav-item" data-tab="workers" onclick="switchTab('workers')">
+                    <span class="nav-icon">⚙️</span>
+                    <span>Workers</span>
+                </button>
+                <button class="nav-item" data-tab="laboratory" onclick="switchTab('laboratory')">
+                    <span class="nav-icon">🧪</span>
+                    <span>Laboratoire</span>
+                </button>
+                <button class="nav-item" data-tab="alerts" onclick="switchTab('alerts')">
+                    <span class="nav-icon">🔔</span>
+                    <span>Alertes</span>
+                    <span class="nav-badge" id="alertsCount">0</span>
+                </button>
+                <button class="nav-item" data-tab="logs" onclick="switchTab('logs')">
+                    <span class="nav-icon">📜</span>
+                    <span>Journal</span>
+                </button>
+                <button class="nav-item" data-tab="trash" onclick="switchTab('trash')">
+                    <span class="nav-icon">🗑️</span>
+                    <span>Corbeille</span>
+                </button>
+            </nav>
+
+            <div class="sidebar-footer">
+                <div class="user-pill">
+                    <div class="user-avatar">A</div>
+                    <div class="user-info">
+                        <span class="user-name">Admin</span>
+                    </div>
+                </div>
+            </div>
+        </aside>
+
+        <!-- ZONE DE CONTENU PRINCIPALE -->
+        <main class="main-content">
+            <!-- VUE : DOCUMENTS (Vue active par défaut) -->
+            <section id="view-documents" class="tab-view active">
+                <!-- EN-TÊTE DE SECTION -->
+                <div class="view-header">
+                    <div class="view-title-group">
+                        <h1 class="view-title">
+                            <span class="title-box"></span>
+                            Documents
+                        </h1>
+                        <p class="view-subtitle">Suivez vos documents reçus et traités en direct</p>
+                    </div>
+
+                    <!-- BARRE D'ACTIONS SUPÉRIEURE -->
+                    <div class="action-bar">
+                        <div class="search-box-wrapper">
+                            <span class="search-prefix-icon">🔍</span>
+                            <input type="text" id="documentSearchInput" class="search-input" 
+                                   placeholder="Montre-moi les factures récentes du client Peugeot" 
+                                   oninput="handleSearchInput(event)">
+                            <button class="filter-btn" onclick="toggleFilterMenu()">
+                                <span class="filter-box-icon"></span>
+                                Filtres
+                            </button>
+                        </div>
+
+                        <div class="view-toggle-group">
+                            <button class="toggle-btn active" id="btnViewGrid" onclick="setViewMode('grid')">
+                                <span class="toggle-icon">⊞</span> Grille
+                            </button>
+                            <button class="toggle-btn" id="btnViewList" onclick="setViewMode('list')">
+                                <span class="toggle-icon">☰</span> Liste
+                            </button>
+                        </div>
+
+                        <!-- BOUTONS D'IMPORT ET D'AJOUT -->
+                        <div class="buttons-action-group">
+                            <input type="file" id="directFileInput" style="display: none;" onchange="handleDirectFileUpload(event)">
+                            <button class="btn btn-outline" onclick="document.getElementById('directFileInput').click()" title="Choisir un fichier sur votre ordinateur">
+                                <span>📁</span> Importer local
+                            </button>
+                            <button class="btn btn-primary" onclick="openNewDocumentModal()">
+                                <span class="btn-icon">＋</span> Nouveau document
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- SOUS-BARRE D'ÉTAT TEMPS RÉEL (Workers, Pannes, File, Débit) -->
+                <div class="status-sub-bar">
+                    <div class="status-indicators">
+                        <div class="indicator-item" id="indicatorWorkers">
+                            <span class="dot dot-green"></span>
+                            <span id="txtActiveWorkers">3 workers actifs</span>
+                        </div>
+                        <div class="indicator-item text-danger" id="indicatorCrashed" style="display: none;">
+                            <span class="dot dot-red"></span>
+                            <span id="txtCrashedWorkers">1 en panne, relance...</span>
+                        </div>
+                        <div class="indicator-item text-muted">
+                            <span id="txtQueuePending">File d'attente : 0 document</span>
+                        </div>
+                    </div>
+                    <div class="throughput-indicator">
+                        <span id="txtThroughput">42 docs/s</span>
+                    </div>
+                </div>
+
+                <!-- GRILLE DES CARTES DE DOCUMENTS -->
+                <div class="documents-grid" id="documentsGrid">
+                    <!-- Généré dynamiquement par app.js -->
+                </div>
+            </section>
+
+            <!-- VUE : TABLEAU DE BORD (Métriques globales) -->
+            <section id="view-dashboard" class="tab-view">
+                <div class="view-header">
+                    <div>
+                        <h1 class="view-title">Tableau de bord</h1>
+                        <p class="view-subtitle">Vue d'ensemble de la performance et des flux concurrents</p>
+                    </div>
+                </div>
+
+                <div class="kpi-grid">
+                    <div class="kpi-card">
+                        <span class="kpi-title">Total Ingéré</span>
+                        <div class="kpi-val" id="kpiTotalIngested">0</div>
+                        <span class="kpi-sub">Sockets, Dossier, Upload</span>
+                    </div>
+                    <div class="kpi-card">
+                        <span class="kpi-title">Traités avec Succès</span>
+                        <div class="kpi-val text-success" id="kpiTotalProcessed">0</div>
+                        <span class="kpi-sub">Indexés et validés</span>
+                    </div>
+                    <div class="kpi-card">
+                        <span class="kpi-title">En Attente IPC</span>
+                        <div class="kpi-val text-info" id="kpiQueueSize">0</div>
+                        <span class="kpi-sub">Files multiprocessing</span>
+                    </div>
+                    <div class="kpi-card">
+                        <span class="kpi-title">Écart Race Condition</span>
+                        <div class="kpi-val" id="kpiRaceGap">0</div>
+                        <span class="kpi-sub" id="kpiRaceText">Synchronisation parfaite</span>
+                    </div>
+                </div>
+
+                <div class="dashboard-panels">
+                    <div class="panel-card">
+                        <h3>Distribution des Canaux d'Ingestion</h3>
+                        <div class="channels-breakdown">
+                            <div class="channel-row">
+                                <span class="badge-channel channel-tcp">TCP</span>
+                                <span class="channel-name">Sockets Réseau (port 9099)</span>
+                                <span class="channel-count" id="countTcp">60%</span>
+                            </div>
+                            <div class="channel-row">
+                                <span class="badge-channel channel-dossier">Dossier</span>
+                                <span class="channel-name">Import local & Folder Watcher</span>
+                                <span class="channel-count" id="countDossier">30%</span>
+                            </div>
+                            <div class="channel-row">
+                                <span class="badge-channel channel-udp">UDP</span>
+                                <span class="channel-name">Flux Datagramme rapide</span>
+                                <span class="channel-count" id="countUdp">10%</span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="panel-card">
+                        <h3>Actions Rapides de Démonstration</h3>
+                        <div class="quick-actions-list">
+                            <button class="btn btn-outline" onclick="injectBatch(20, false)">🚀 Injecter 20 documents</button>
+                            <button class="btn btn-outline" onclick="injectBatch(100, false)">⚡ Injection massive (100 docs)</button>
+                            <button class="btn btn-danger-outline" onclick="killWorker(0)">💥 Crash test Worker #0</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- VUE : WORKERS (Supervision de processus) -->
+            <section id="view-workers" class="tab-view">
+                <div class="view-header">
+                    <div>
+                        <h1 class="view-title">Gestion des Workers</h1>
+                        <p class="view-subtitle">Supervision du pool multiprocessing et tolérance aux pannes (Erlang/OTP)</p>
+                    </div>
+                    <button class="btn btn-danger" onclick="killWorker(0)">💥 Forcer panne Worker #0 (SIGKILL)</button>
+                </div>
+
+                <div class="workers-table-container">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>Worker</th>
+                                <th>PID OS</th>
+                                <th>Statut</th>
+                                <th>Tâches Traitées</th>
+                                <th>Redémarrages (Pannes)</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="workersTableBody">
+                            <!-- Rempli dynamiquement -->
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- VUE : LABORATOIRE (Race condition & Benchmark GIL) -->
+            <section id="view-laboratory" class="tab-view">
+                <div class="view-header">
+                    <div>
+                        <h1 class="view-title">Laboratoire de Concurrence</h1>
+                        <p class="view-subtitle">Expérimentations pédagogiques pour la soutenance (Race Condition & GIL)</p>
+                    </div>
+                </div>
+
+                <div class="lab-grid">
+                    <div class="lab-card">
+                        <div class="lab-card-header">
+                            <span class="lab-tag">Scène 1 : Concurrence Mémoire</span>
+                            <h3>Verrou d'Indexation (threading.RLock)</h3>
+                        </div>
+                        <p class="lab-desc">
+                            Activez ou désactivez le verrou pour observer les <strong>Lost Updates</strong> en direct
+                            lors de mises à jour simultanées dans l'index mémoire partagé.
+                        </p>
+                        <div class="lab-action-box">
+                            <button class="btn btn-lock" id="btnLabLock" onclick="toggleLock()">
+                                <span id="labLockIcon">🔒</span> <span id="labLockText">Verrou : ACTIF</span>
+                            </button>
+                            <button class="btn btn-outline" onclick="injectBatch(50, false)">Injecter 50 écritures concurrentes</button>
+                        </div>
+                        <div class="lab-metric-box" id="labRaceBox">
+                            <span>Écart mesuré (mises à jour perdues) :</span>
+                            <strong id="labRaceGapVal">0</strong>
+                        </div>
+                    </div>
+
+                    <div class="lab-card">
+                        <div class="lab-card-header">
+                            <span class="lab-tag">Scène 2 : Résilience Superviseur</span>
+                            <h3>Reprise Immédiate sur Panne</h3>
+                        </div>
+                        <p class="lab-desc">
+                            Simule une mort brutale (SIGKILL) sur un processus worker. Le superviseur détecte
+                            le code de retour anormal, réalloue une file IPC saine et redémarre le worker en &lt; 0.5s.
+                        </p>
+                        <div class="lab-action-box">
+                            <button class="btn btn-danger" onclick="killWorker(0)">💥 Tuer Worker #0 (SIGKILL)</button>
+                            <button class="btn btn-outline" onclick="injectBatch(20, true)">Injecter lot avec document poison</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- VUE : CANAUX (Sockets, Watcher, Asyncio) -->
+            <section id="view-channels" class="tab-view">
+                <div class="view-header">
+                    <div>
+                        <h1 class="view-title">Canaux d'Ingestion</h1>
+                        <p class="view-subtitle">Points d'entrée réseau, système de fichiers et asynchrone</p>
+                    </div>
+                </div>
+
+                <div class="channels-grid">
+                    <div class="channel-card">
+                        <div class="channel-card-header">
+                            <span class="badge-channel channel-tcp">TCP</span>
+                            <span class="badge-status status-active">Actif</span>
+                        </div>
+                        <h3>Serveur Sockets TCP</h3>
+                        <p>Protocole binaire/JSON à trames 4 octets. Écoute sur <code>127.0.0.1:9099</code> avec thread pool.</p>
+                    </div>
+                    <div class="channel-card">
+                        <div class="channel-card-header">
+                            <span class="badge-channel channel-dossier">Dossier</span>
+                            <span class="badge-status status-active">Actif</span>
+                        </div>
+                        <h3>Folder Watcher & Import Local</h3>
+                        <p>Surveillance du dossier <code>data/incoming/</code> et import direct de fichiers locaux.</p>
+                    </div>
+                    <div class="channel-card">
+                        <div class="channel-card-header">
+                            <span class="badge-channel channel-udp">Asyncio</span>
+                            <span class="badge-status status-active">Actif</span>
+                        </div>
+                        <h3>Client Asynchrone</h3>
+                        <p>Injection burst haute cadence via Event Loop multiplexant des centaines de sockets.</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- VUE : ALERTES -->
+            <section id="view-alerts" class="tab-view">
+                <div class="view-header">
+                    <div>
+                        <h1 class="view-title">Alertes & Résilience</h1>
+                        <p class="view-subtitle">Historique des pannes, résurrections et anomalies détectées</p>
+                    </div>
+                </div>
+                <div class="alerts-list" id="alertsList">
+                    <div class="empty-state">Aucune anomalie critique enregistrée.</div>
+                </div>
+            </section>
+
+            <!-- VUE : JOURNAL -->
+            <section id="view-logs" class="tab-view">
+                <div class="view-header">
+                    <div>
+                        <h1 class="view-title">Journal d'Audit & Événements SSE</h1>
+                        <p class="view-subtitle">Flux d'événements temps réel émis par les threads et processus</p>
+                    </div>
+                    <button class="btn btn-outline" onclick="clearLogs()">Vider</button>
+                </div>
+                <div class="log-stream-box" id="logStreamBox"></div>
+            </section>
+
+            <!-- VUE : CORBEILLE -->
+            <section id="view-trash" class="tab-view">
+                <div class="view-header">
+                    <div>
+                        <h1 class="view-title">Corbeille & Échecs</h1>
+                        <p class="view-subtitle">Documents illisibles ou rejetés lors de l'extraction OCR</p>
+                    </div>
+                </div>
+                <div class="trash-list" id="trashList">
+                    <div class="empty-state">Aucun document en quarantaine.</div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- MODAL : DÉTAILS DU DOCUMENT & RÉSULTATS OCR -->
+    <div class="modal-backdrop" id="docDetailsModal">
+        <div class="modal-card doc-details-card">
+            <div class="modal-header">
+                <div>
+                    <h2 id="modalDocTitle" style="margin: 0; font-size: 17px;">Détails du document</h2>
+                    <span id="modalDocSubtitle" style="font-size: 12px; color: var(--text-muted);">Informations & Extraction OCR</span>
+                </div>
+                <button class="btn-close" onclick="closeDocDetailsModal()">✕</button>
+            </div>
+            <div class="modal-body" id="modalDocContent">
+                <!-- Rempli dynamiquement par app.js -->
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline" onclick="closeDocDetailsModal()">Fermer</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- MODAL : NOUVEAU DOCUMENT & IMPORT LOCAL -->
+    <div class="modal-backdrop" id="newDocModal">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h2>Importer ou Créer un Document</h2>
+                <button class="btn-close" onclick="closeNewDocumentModal()">✕</button>
+            </div>
+            <form id="newDocForm" onsubmit="handleNewDocumentSubmit(event)">
+                
+                <!-- ZONE DE GLISSER-DÉPOSER / SÉLECTION DE FICHIER LOCAL -->
+                <div class="drop-zone" id="modalDropZone" 
+                     onclick="document.getElementById('modalFileInput').click()"
+                     ondragover="handleModalDragOver(event)"
+                     ondragleave="handleModalDragLeave(event)"
+                     ondrop="handleModalDrop(event)">
+                    <input type="file" id="modalFileInput" style="display: none;" onchange="handleModalFileSelect(event)">
+                    <div class="drop-icon">📁</div>
+                    <div class="drop-text"><strong>Cliquez pour parcourir</strong> ou glissez votre fichier ici</div>
+                    <div class="drop-sub">PDF, TXT, JPEG, PNG, DOCX, CSV depuis votre ordinateur</div>
+                    
+                    <div class="file-preview-pill" id="modalFilePill" style="display: none;">
+                        <span class="pill-icon">📄</span>
+                        <span class="pill-name" id="modalSelectedName">nom_fichier.pdf</span>
+                        <span class="pill-size" id="modalSelectedSize">(24 KB)</span>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label>Nom du fichier</label>
+                    <input type="text" id="docInputFilename" placeholder="facture_peugeot_entretien.pdf" required>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Client</label>
+                        <input type="text" id="docInputClient" placeholder="Peugeot" required>
+                    </div>
+                    <div class="form-group">
+                        <label>Canal d'ingestion</label>
+                        <select id="docInputChannel">
+                            <option value="Dossier" selected>Dossier (Import local)</option>
+                            <option value="TCP">TCP (Réseau)</option>
+                            <option value="UDP">UDP (Flux rapide)</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Type de document</label>
+                        <select id="docInputType">
+                            <option value="facture">Facture</option>
+                            <option value="contrat">Contrat</option>
+                            <option value="ticket">Ticket</option>
+                            <option value="courrier">Courrier</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Montant (optionnel)</label>
+                        <input type="text" id="docInputAmount" placeholder="174,00 €">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>Contenu texte (extrait automatiquement ou éditable)</label>
+                    <textarea id="docInputContent" rows="3" placeholder="Texte extrait du document pour calcul OCR et NLP..."></textarea>
+                </div>
+                <div class="form-check">
+                    <input type="checkbox" id="docInputCrash">
+                    <label for="docInputCrash">⚠️ Document empoisonné (provoque le crash du worker pour tester le superviseur)</label>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline" onclick="closeNewDocumentModal()">Annuler</button>
+                    <button type="submit" class="btn btn-primary" id="btnSubmitDoc">Importer dans le pipeline</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script src="app.js?v=2"></script>
+</body>
+</html>

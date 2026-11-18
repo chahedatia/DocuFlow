@@ -1,0 +1,24 @@
+# DocuFlow - Dépendances Python
+# ==============================================================================
+# DocuFlow est conçu avec la BIBLIOTHÈQUE STANDARD de Python 3.10+ :
+# - multiprocessing  : Workers parallèles de calcul CPU & IPC
+# - threading        : Serveur réseau, surveillance de dossier, audit logger
+# - asyncio          : Bus d'événements, streaming SSE, client de charge réseau
+# - socket           : Ingestion TCP brute binaire/JSON
+# - http.server      : Serveur Web Dashboard temps réel & API REST
+#
+# Aucune installation 'pip' n'est obligatoire pour exécuter DocuFlow,
+# son tableau de bord web, sa suite de tests ou son benchmark.
+# ==============================================================================
+
+# Outils optionnels de développement, linting et tests avancés :
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+black>=24.0.0
+flake8>=7.0.0
+matplotlib>=3.8.0
+
+# OCR réel via Tesseract (nécessite aussi `brew install tesseract ghostscript poppler`)
+pytesseract>=0.3.10
+pdf2image>=1.16.3
+Pillow>=10.0.0

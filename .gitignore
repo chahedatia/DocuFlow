@@ -1,0 +1,25 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Environment
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Data artifacts
+data/incoming/*
+data/processed/*
+data/failed/*
+data/logs/*
+!data/incoming/.gitkeep
+!data/processed/.gitkeep
+!data/failed/.gitkeep
+!data/logs/.gitkeep
+
+# macOS
+.DS_Store

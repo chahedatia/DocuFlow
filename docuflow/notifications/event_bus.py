@@ -1,0 +1,76 @@
+"""Bus d'événements asynchrone et diffusion temps réel (Pattern Pub/Sub + SSE).
+
+Fait le pont entre les threads/processus de traitement et l'Event Loop Asyncio :
+permet à n'importe quel thread d'émettre des événements via call_soon_threadsafe()
+et diffuse les événements vers les clients Web en flux continu SSE (Server-Sent Events).
+"""
+
+import asyncio
+from collections import deque
+import json
+import logging
+import threading
+import time
+from typing import Any, Deque, Dict, List, Optional, Set
+
+logger = logging.getLogger("DocuFlow.EventBus")
+
+
+class AsyncEventBus:
+    """Bus d'événements asynchrone assurant le pont entre threads et Event Loop."""
+
+    def __init__(self, history_size: int = 50) -> None:
+        self.history_size = history_size
+        self._history: Deque[Dict[str, Any]] = deque(maxlen=history_size)
+        self._subscribers: Set[asyncio.Queue] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock = threading.Lock()
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Enregistre la boucle d'événements asyncio principale."""
+        self._loop = loop
+
+    def publish_from_thread(self, event_type: str, data: Dict[str, Any]) -> None:
+        """Méthode thread-safe appelée depuis n'importe quel thread ou callback."""
+        event = {
+            "type": event_type,
+            "data": data,
+            "timestamp": time.time(),
+        }
+
+        with self._lock:
+            self._history.append(event)
+
+        if self._loop and self._loop.is_running():
+            # Injection sécurisée dans la boucle asyncio depuis un thread externe
+            self._loop.call_soon_threadsafe(self._dispatch_to_subscribers, event)
+
+    def _dispatch_to_subscribers(self, event: Dict[str, Any]) -> None:
+        """Diffusion de l'événement à toutes les files clientes SSE actives."""
+        dead_subscribers = []
+        for q in self._subscribers:
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                # File saturée, le client est probablement trop lent ou déconnecté
+                dead_subscribers.append(q)
+            except Exception:
+                dead_subscribers.append(q)
+
+        for q in dead_subscribers:
+            self._subscribers.discard(q)
+
+    def subscribe(self) -> asyncio.Queue:
+        """Abonne un nouveau flux SSE (retourne une asyncio.Queue dédiée)."""
+        q: asyncio.Queue = asyncio.Queue(maxsize=100)
+        self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        """Désabonne une file de flux SSE."""
+        self._subscribers.discard(q)
+
+    def get_history(self) -> List[Dict[str, Any]]:
+        """Retourne la copie thread-safe des derniers événements survenus."""
+        with self._lock:
+            return list(self._history)
