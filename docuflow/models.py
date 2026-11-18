@@ -1,4 +1,8 @@
+# ----------------------------------------------------------------------
+# models.py – Data model definitions for DocuFlow
+# ----------------------------------------------------------------------
 """Modèles de données du système DocuFlow.
+
 
 Définit les structures de données partagées : documents, résultats de calcul,
 états de santé des workers et métriques système.

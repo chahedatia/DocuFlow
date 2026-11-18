@@ -89,7 +89,7 @@ class FolderWatcher:
             # Déplacement vers le dossier traité
             dest = self.config.PROCESSED_DIR / file_path.name
             shutil.move(str(file_path), str(dest))
-            logger.info("Fichier ingéré depuis le dossier: %s (id: %s)", file_path.name, doc_id if 'doc_id' in locals() else file_path.name)
+            logger.info("Fichier ingéré depuis le dossier: %s", file_path.name)
 
             doc = Document(
                 filename=file_path.name,

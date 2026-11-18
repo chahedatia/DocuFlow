@@ -1,3 +1,6 @@
+# ----------------------------------------------------------------------
+# __init__.py – Package metadata and public API for DocuFlow
+# ----------------------------------------------------------------------
 """DocuFlow: Plateforme Concurrente de Traitement et d'Ingestion Documentaire.
 
 Couvre Multithreading, Multiprocessing, Asyncio et Sockets réseau.
