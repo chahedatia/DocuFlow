@@ -21,12 +21,15 @@ from urllib.parse import parse_qs, urlparse
 from docuflow.models import Document, DocumentStatus
 
 logger = logging.getLogger("DocuFlow.DashboardServer")
+# Dossier "static" situé à côté de ce fichier : contient index.html, CSS et JS
 STATIC_DIR = Path(__file__).parent / "static"
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     """Serveur HTTP multi-threadé permettant à chaque client SSE ou REST de vivre sur son thread."""
+    # Les threads clients s'arrêtent avec le programme principal
     daemon_threads = True
+    # Permet de relancer le serveur immédiatement sur le même port
     allow_reuse_address = True
 
 
@@ -34,11 +37,13 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
     """Gestionnaire de requêtes HTTP REST et flux temps réel SSE."""
 
     def __init__(self, *args, **kwargs):
+        # Sert les fichiers statiques depuis STATIC_DIR
         super().__init__(*args, directory=str(STATIC_DIR), **kwargs)
 
     @property
     def orchestrator(self):
         """Référence vers le composant d'orchestration global."""
+        # L'orchestrateur est attaché au serveur dans DashboardServer.start()
         return getattr(self.server, "orchestrator", None)
 
     def end_headers(self) -> None:
@@ -54,18 +59,23 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         path = parsed_url.path
 
         if path == "/api/events":
+            # Flux temps réel (SSE)
             self._handle_sse_stream()
         elif path == "/api/status":
+            # État complet : métriques, workers, documents...
             self._send_json(self.orchestrator.get_full_status())
         elif path == "/api/documents":
+            # Liste de tous les documents indexés
             docs = self.orchestrator.index.get_all_documents()
             self._send_json([d.to_dict() for d in docs])
         elif path == "/api/search":
+            # Recherche par mot-clé : /api/search?q=...
             query_params = parse_qs(parsed_url.query)
             keyword = query_params.get("q", [""])[0]
             results = self.orchestrator.index.search(keyword)
             self._send_json([r.to_dict() for r in results])
         else:
+            # Tout le reste : fichiers statiques ("/" renvoie index.html)
             if path in ("", "/"):
                 self.path = "/index.html"
             super().do_GET()
@@ -77,18 +87,22 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         body = self._read_json_body()
 
         if path == "/api/lock/toggle":
+            # Active/désactive le verrou de l'index (démo des race conditions)
             current_state = self.orchestrator.index.use_lock
             new_state = not current_state
             self.orchestrator.index.set_lock_enabled(new_state)
+            # Prévient tous les clients connectés du changement
             self.orchestrator.event_bus.publish_from_thread("LOCK_TOGGLED", {"lock_enabled": new_state})
             self._send_json({"lock_enabled": new_state, "message": f"Verrou {'activé' if new_state else 'désactivé'}"})
 
         elif path == "/api/worker/kill":
+            # Crash test : tue volontairement un worker pour tester la relance
             worker_id = int(body.get("worker_id", 0))
             killed = self.orchestrator.supervisor.simulate_worker_crash(worker_id)
             self._send_json({"worker_id": worker_id, "killed": killed})
 
         elif path == "/api/inject":
+            # Injecte un lot de documents de test (avec option de crash sur le premier)
             count = int(body.get("count", 10))
             crash_first = bool(body.get("crash_first", False))
             self.orchestrator.inject_test_documents(count=count, inject_crash=crash_first)
@@ -96,6 +110,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
         elif path in ("/api/documents/new", "/api/documents/upload"):
             # Importation d'un document local ou création interactive
+            # --- Lecture des champs avec valeurs par défaut ---
             filename = body.get("filename") or "document_importe.pdf"
             content = body.get("content") or ""
             client_name = body.get("client_name") or ""
@@ -103,7 +118,9 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             channel = body.get("channel") or "Dossier"
             amount = body.get("amount_str")
             size_kb = int(body.get("size_kb", 12))
+            # Nombre de pages estimé d'après la taille (≈ 1 page / 15 KB), minimum 1
             pages = max(1, int(body.get("pages", max(1, size_kb // 15 + 1))))
+            # Document "poison" : fait planter le worker (démo de supervision)
             should_crash = bool(body.get("should_crash", False))
 
             # Si le contenu extrait est vide (ex: upload binaire PDF/Image), générer un contexte OCR cohérent
@@ -117,6 +134,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 )
 
             # Enregistrement physique du fichier dans data/incoming ou data/processed
+            # (fichier binaire décodé depuis le Base64, sinon le contenu texte)
             file_base64 = body.get("file_base64")
             dest_file = self.orchestrator.config.PROCESSED_DIR / filename
             try:
@@ -125,8 +143,10 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 else:
                     dest_file.write_text(content, encoding="utf-8", errors="replace")
             except Exception as e:
+                # L'échec d'écriture n'empêche pas l'ingestion du document
                 logger.warning("Échec d'enregistrement physique du fichier: %s", e)
 
+            # Construction de l'objet Document à envoyer au pipeline
             doc = Document(
                 filename=filename,
                 source_path=str(dest_file.resolve()),
@@ -155,6 +175,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             })
 
         elif path == "/api/index/clear":
+            # Vide complètement l'index des documents
             self.orchestrator.index.clear()
             self._send_json({"status": "CLEARED"})
 
@@ -163,6 +184,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def _handle_sse_stream(self) -> None:
         """Gère le streaming continu Server-Sent Events (SSE)."""
+        # En-têtes SSE : connexion longue qui reste ouverte
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -170,16 +192,19 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
+        # Chaque client a sa propre file d'événements, alimentée par broadcast_event()
         client_queue: queue.Queue = queue.Queue(maxsize=100)
         self.server.register_sse_client(client_queue)
 
         try:
+            # À la connexion, on rejoue l'historique pour que le client rattrape son retard
             history = self.orchestrator.event_bus.get_history()
             for evt in history:
                 payload = f"data: {json.dumps(evt)}\n\n".encode("utf-8")
                 self.wfile.write(payload)
             self.wfile.flush()
 
+            # Boucle principale : envoie chaque nouvel événement dès qu'il arrive
             while getattr(self.server, "is_running", True):
                 try:
                     event = client_queue.get(timeout=0.5)
@@ -187,14 +212,18 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                     self.wfile.write(payload)
                     self.wfile.flush()
                 except queue.Empty:
+                    # Aucun événement : message "keep-alive" pour garder la connexion
+                    # et détecter un client déconnecté
                     try:
                         self.wfile.write(b": keep-alive\n\n")
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError):
                         break
         except (BrokenPipeError, ConnectionResetError):
+            # Le client a fermé la page : situation normale
             pass
         finally:
+            # Nettoyage : on retire toujours le client de la liste
             self.server.unregister_sse_client(client_queue)
 
     def _read_json_body(self) -> dict:
@@ -205,6 +234,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             try:
                 return json.loads(raw_data)
             except Exception:
+                # JSON invalide : on renvoie un dictionnaire vide
                 return {}
         return {}
 
@@ -219,6 +249,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.wfile.write(encoded)
 
     def log_message(self, format: str, *args: Any) -> None:
+        # Désactive les logs HTTP par défaut dans la console
         pass
 
 
@@ -231,12 +262,15 @@ class DashboardServer:
         self.orchestrator = orchestrator
         self.server: Optional[ThreadedHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+        # Ensemble des files des clients SSE connectés, protégé par un verrou
+        # car il est modifié depuis plusieurs threads
         self._sse_clients: set[queue.Queue] = set()
         self._sse_lock = threading.Lock()
 
     def start(self) -> None:
         """Démarre le serveur HTTP dans un thread dédié."""
         self.server = ThreadedHTTPServer((self.host, self.port), DashboardRequestHandler)
+        # Partage l'orchestrateur et les fonctions SSE avec les gestionnaires de requêtes
         self.server.orchestrator = self.orchestrator
         self.server.is_running = True
         self.server.register_sse_client = self._register_sse
@@ -263,15 +297,18 @@ class DashboardServer:
                 try:
                     q.put_nowait(event)
                 except queue.Full:
+                    # File pleine = client trop lent ou mort : on le déconnecte
                     dead.append(q)
             for q in dead:
                 self._sse_clients.discard(q)
 
     def _register_sse(self, q: queue.Queue) -> None:
+        """Ajoute un client SSE à la liste de diffusion."""
         with self._sse_lock:
             self._sse_clients.add(q)
 
     def _unregister_sse(self, q: queue.Queue) -> None:
+        """Retire un client SSE de la liste de diffusion."""
         with self._sse_lock:
             self._sse_clients.discard(q)
 
@@ -283,3 +320,7 @@ class DashboardServer:
             self.server.server_close()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
+
+
+# Alias explicite pour le nouveau nom de l'interface
+CaptureFlowServer = DashboardServer

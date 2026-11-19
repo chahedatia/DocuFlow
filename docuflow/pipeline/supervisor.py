@@ -32,23 +32,29 @@ class ProcessSupervisor:
         on_event_callback: Optional[Callable[[str, dict], None]] = None,
     ) -> None:
         self.config = config
+        # Fonction appelée à chaque événement important (démarrage, crash, résurrection)
+        # pour prévenir le reste du système (bus d'événements, dashboard)
         self.on_event_callback = on_event_callback
 
         # Dictionnaire d'état interne protégé par un verrou
+        # (lu par le dashboard, modifié par le thread de supervision)
         self.status_dict: Dict[int, dict] = {}
         self._status_lock = threading.Lock()
 
         # Files d'entrée dédiées par worker : évite la corruption de sémaphore en cas de SIGKILL
+        # (si un processus meurt en tenant une file partagée, elle peut rester bloquée
+        # pour tous les autres : une file par worker limite la panne à un seul)
         self.worker_queues: Dict[int, mp.Queue] = {}
+        # Index du prochain worker à servir (distribution tournante)
         self._rr_index = 0
         self._dispatch_lock = threading.Lock()
 
         # File de sortie partagée pour les résultats
         self.result_queue: mp.Queue = mp.Queue()
-        # File de télémétrie
+        # File de télémétrie (état des workers : occupé, libre, document en cours...)
         self.telemetry_queue: mp.Queue = mp.Queue()
 
-        # Événement d'arrêt global
+        # Événement d'arrêt global (partagé avec tous les processus workers)
         self.stop_event: mp.Event = mp.Event()
 
         # Dictionnaire des workers actifs : {worker_id: DocumentWorker}
@@ -69,6 +75,7 @@ class ProcessSupervisor:
 
             logger.info("Démarrage du Superviseur avec %d workers...", self.config.NUM_WORKERS)
 
+            # Création des N processus workers
             for worker_id in range(self.config.NUM_WORKERS):
                 self._spawn_worker(worker_id)
 
@@ -83,6 +90,7 @@ class ProcessSupervisor:
     def _spawn_worker(self, worker_id: int, restarts: int = 0) -> DocumentWorker:
         """Instancie, initialise la télémétrie et démarre un nouveau worker avec file dédiée."""
         # Création d'une file d'entrée dédiée neuve pour ce worker (isolation stricte)
+        # (lors d'une relance, l'ancienne file est remplacée par une file saine)
         task_q: mp.Queue = mp.Queue()
         self.worker_queues[worker_id] = task_q
 
@@ -98,6 +106,7 @@ class ProcessSupervisor:
         self.workers[worker_id] = worker
 
         # Initialisation de la télémétrie locale
+        # (on conserve le compteur de tâches terminées d'un éventuel worker précédent)
         with self._status_lock:
             self.status_dict[worker_id] = {
                 "worker_id": worker_id,
@@ -122,6 +131,7 @@ class ProcessSupervisor:
 
     def _drain_telemetry(self) -> None:
         """Dépile les messages de télémétrie envoyés par les workers."""
+        # Vide la file sans jamais bloquer (get_nowait) jusqu'à ce qu'elle soit vide
         while True:
             try:
                 msg = self.telemetry_queue.get_nowait()
@@ -130,6 +140,7 @@ class ProcessSupervisor:
                     with self._status_lock:
                         if wid in self.status_dict:
                             curr = self.status_dict[wid]
+                            # Un worker signale qu'il a terminé une tâche
                             if msg.get("inc_tasks"):
                                 curr["tasks_completed"] = curr.get("tasks_completed", 0) + 1
                             curr["pid"] = msg.get("pid", curr.get("pid", 0))
@@ -143,8 +154,10 @@ class ProcessSupervisor:
         """Boucle de surveillance périodique de l'intégrité des workers."""
         while self._is_running and not self.stop_event.is_set():
             try:
+                # 1. Mise à jour de l'état des workers à partir de la télémétrie
                 self._drain_telemetry()
 
+                # 2. Vérification de chaque worker
                 for worker_id in list(self.workers.keys()):
                     worker = self.workers.get(worker_id)
                     if worker is None:
@@ -158,6 +171,7 @@ class ProcessSupervisor:
                             worker_id, worker.pid, exit_code
                         )
 
+                        # Marque le worker comme planté et compte le redémarrage
                         with self._status_lock:
                             info = self.status_dict.get(worker_id, {})
                             restarts = info.get("restarts_count", 0) + 1
@@ -171,7 +185,7 @@ class ProcessSupervisor:
                                 "restarts": restarts,
                             })
 
-                        # Nettoyage de l'ancien worker
+                        # Nettoyage de l'ancien worker (libère ses ressources système)
                         try:
                             worker.close()
                         except Exception:
@@ -188,9 +202,11 @@ class ProcessSupervisor:
                                 "restarts": restarts,
                             })
 
+                # Pause entre deux inspections
                 time.sleep(self.config.SUPERVISOR_CHECK_INTERVAL)
 
             except Exception as exc:
+                # Une erreur ne doit jamais arrêter la supervision
                 logger.error("Erreur dans la boucle de supervision: %s", exc)
                 time.sleep(0.5)
 
@@ -198,6 +214,7 @@ class ProcessSupervisor:
         """Distribue un document vers la file d'entrée du worker le plus disponible."""
         with self._dispatch_lock:
             # Distribution Round-Robin
+            # (chacun son tour : worker 0, 1, 2, ..., puis retour au worker 0)
             target_id = self._rr_index % self.config.NUM_WORKERS
             self._rr_index += 1
 
@@ -219,6 +236,7 @@ class ProcessSupervisor:
                 info = self.status_dict.get(worker_id, {})
                 if info:
                     worker_obj = self.workers.get(worker_id)
+                    # is_alive peut lever une erreur si le processus a été fermé
                     try:
                         alive = worker_obj.is_alive() if worker_obj else False
                     except (ValueError, Exception):
@@ -230,6 +248,7 @@ class ProcessSupervisor:
                     except ValueError:
                         state_enum = WorkerState.IDLE
 
+                    # Objet envoyé au dashboard pour le tableau des workers
                     telemetry_list.append(WorkerHealth(
                         worker_id=worker_id,
                         pid=pid,
@@ -247,6 +266,7 @@ class ProcessSupervisor:
         if worker and worker.is_alive():
             logger.info("Démonstration : Envoi de SIGKILL au worker #%d (PID %d)", worker_id, worker.pid)
             try:
+                # SIGKILL : arrêt immédiat, impossible à intercepter par le processus
                 os.kill(worker.pid, signal.SIGKILL)
                 return True
             except ProcessLookupError:
@@ -263,6 +283,7 @@ class ProcessSupervisor:
             self.stop_event.set()
 
             # Envoi de sentinelles d'arrêt dans chaque file
+            # (None = "plus de travail", pour réveiller les workers en attente)
             for q in self.worker_queues.values():
                 try:
                     q.put_nowait(None)
@@ -273,6 +294,7 @@ class ProcessSupervisor:
             for worker_id, worker in self.workers.items():
                 if worker.is_alive():
                     worker.join(timeout=1.0)
+                    # Si le worker ne s'arrête pas dans la seconde, on le force
                     if worker.is_alive():
                         logger.warning("Forçage de l'arrêt pour worker #%d (PID %d)", worker_id, worker.pid)
                         worker.terminate()

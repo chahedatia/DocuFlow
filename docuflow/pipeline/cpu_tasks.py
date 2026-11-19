@@ -29,11 +29,14 @@ try:
     import pytesseract
     from PIL import Image
     _TESSERACT_AVAILABLE = True
+    # Recherche de l'exécutable Tesseract : d'abord dans le PATH, puis dans les
+    # emplacements classiques (Homebrew sur Mac, /usr/local, /usr/bin sur Linux)
     for candidate_bin in [shutil.which("tesseract"), "/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract"]:
         if candidate_bin and os.path.exists(candidate_bin):
             pytesseract.pytesseract.tesseract_cmd = candidate_bin
             break
 except ImportError:
+    # Bibliothèques absentes : le programme continue sans OCR réel
     _TESSERACT_AVAILABLE = False
     logger.warning("pytesseract / Pillow non installés — OCR désactivé (fallback texte brut).")
 
@@ -52,12 +55,16 @@ except ImportError:
 
 def compute_shannon_entropy(text: str) -> float:
     """Calcule l'entropie de Shannon d'une chaîne de caractères."""
+    # L'entropie mesure le "désordre" du texte : plus les caractères sont variés
+    # et également répartis, plus elle est élevée
     if not text:
         return 0.0
+    # Comptage de la fréquence de chaque caractère
     frequencies = {}
     for char in text:
         frequencies[char] = frequencies.get(char, 0) + 1
 
+    # Formule de Shannon : H = -somme(p * log2(p))
     entropy = 0.0
     text_len = len(text)
     for count in frequencies.values():
@@ -68,17 +75,22 @@ def compute_shannon_entropy(text: str) -> float:
 
 def extract_keywords_and_stats(text: str) -> Tuple[List[str], int]:
     """Analyse lexicale, nettoyage et extraction des mots-clés prépondérants."""
+    # Extraction des mots de 3 lettres ou plus (accents inclus), en minuscules
     words = re.findall(r"\b[a-zA-ZÀ-ÿ]{3,}\b", text.lower())
+    # Mots vides (articles, prépositions...) à ignorer car sans intérêt
     stop_words = {
         "les", "des", "une", "pour", "dans", "avec", "sur", "par",
         "the", "and", "for", "with", "from", "that", "this", "sont", "est",
         "docuflow", "document", "fichier"
     }
     filtered_words = [w for w in words if w not in stop_words]
+    # Comptage des occurrences de chaque mot
     freq = {}
     for w in filtered_words:
         freq[w] = freq.get(w, 0) + 1
 
+    # Tri par fréquence décroissante : on garde les 6 mots les plus fréquents
+    # et on renvoie aussi le nombre total de mots
     sorted_keywords = sorted(freq.keys(), key=lambda k: freq[k], reverse=True)
     return sorted_keywords[:6], len(words)
 
@@ -87,6 +99,7 @@ def extract_keywords_and_stats(text: str) -> Tuple[List[str], int]:
 # OCR réel via Tesseract
 # ---------------------------------------------------------------------------
 
+# Extensions de fichiers reconnues comme des images
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 
 
@@ -101,6 +114,8 @@ def real_ocr(doc: Document) -> Tuple[str, float]:
     Retourne :
         (texte_ocr: str, confiance: float)  — confiance entre 0.0 et 1.0
     """
+    # Recherche du fichier source : chemin enregistré dans le document,
+    # sinon dans les dossiers "processed" puis "incoming"
     src = Path(doc.source_path) if doc.source_path else None
     if not (src and src.exists()):
         for candidate in [Path("data/processed") / doc.filename, Path("data/incoming") / doc.filename]:
@@ -117,8 +132,10 @@ def real_ocr(doc: Document) -> Tuple[str, float]:
         try:
             img = Image.open(src)
             try:
+                # Reconnaissance en français + anglais
                 text = pytesseract.image_to_string(img, lang="fra+eng")
             except Exception:
+                # Si le pack de langues est absent, on réessaie avec la langue par défaut
                 text = pytesseract.image_to_string(img)
 
             # Confiance : proportion de caractères alphanumériques dans le résultat
@@ -137,6 +154,7 @@ def real_ocr(doc: Document) -> Tuple[str, float]:
             return doc.content, 0.5
 
         try:
+            # Chaque page du PDF est convertie en image (300 dpi) puis passée à l'OCR
             pages_images = convert_from_path(str(src), dpi=300)
             page_texts = []
             for i, page_img in enumerate(pages_images):
@@ -144,6 +162,7 @@ def real_ocr(doc: Document) -> Tuple[str, float]:
                 page_texts.append(page_text)
                 logger.debug("Page %d/%d OCR terminée (%d caractères)", i + 1, len(pages_images), len(page_text))
 
+            # Assemblage du texte de toutes les pages
             full_text = "\n\n".join(page_texts).strip()
             chars = sum(c.isalnum() or c.isspace() for c in full_text)
             confidence = min(chars / (len(full_text) or 1), 1.0)
@@ -165,10 +184,13 @@ def real_ocr(doc: Document) -> Tuple[str, float]:
 
 def process_document_cpu_bound(doc: Document, worker_id: int, iterations: int = 150_000) -> ProcessingResult:
     """Exécute l'ensemble du pipeline CPU-bound pour un document donné."""
+    # Chronomètre et identifiant du processus (PID) qui exécute le traitement
     start_time = time.perf_counter()
     pid = os.getpid()
 
     # Démonstration pédagogique de panne brutale
+    # os._exit tue le processus immédiatement, sans nettoyage, comme un vrai crash.
+    # Le superviseur doit alors détecter la panne et relancer le worker.
     if doc.should_crash:
         os._exit(42)
 
@@ -180,6 +202,8 @@ def process_document_cpu_bound(doc: Document, worker_id: int, iterations: int = 
             doc.content = ocr_text
 
         # 2. Hachage cryptographique pour intégrité et déduplication
+        # (empreinte SHA-256 du contenu, avec des tours supplémentaires proportionnels
+        # au nombre de pages pour simuler une charge de calcul)
         hasher = hashlib.sha256()
         hasher.update(doc.content.encode("utf-8", errors="ignore"))
         for _ in range(doc.pages * 50):
@@ -198,6 +222,7 @@ def process_document_cpu_bound(doc: Document, worker_id: int, iterations: int = 
             keywords.append(doc.doc_type.capitalize())
 
         # Statut spécifique
+        # (déterminé ici d'après le nom du fichier : démonstration des différents états)
         status = DocumentStatus.INDEXED
         if "doublon" in doc.filename.lower() or "ticket" in doc.filename.lower():
             status = DocumentStatus.DUPLICATE
@@ -208,6 +233,7 @@ def process_document_cpu_bound(doc: Document, worker_id: int, iterations: int = 
 
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
 
+        # Résultat complet renvoyé au processus principal
         return ProcessingResult(
             doc_id=doc.id,
             filename=doc.filename,
@@ -219,15 +245,16 @@ def process_document_cpu_bound(doc: Document, worker_id: int, iterations: int = 
             amount_str=doc.amount_str,
             size_kb=doc.size_kb,
             execution_time_ms=elapsed_ms,
-            extracted_keywords=keywords[:4],
+            extracted_keywords=keywords[:4],      # 4 mots-clés maximum
             word_count=word_count,
-            checksum_sha256=checksum[:16],
+            checksum_sha256=checksum[:16],        # empreinte raccourcie (16 caractères)
             ocr_confidence=confidence,
-            ocr_text=ocr_text[:500],
+            ocr_text=ocr_text[:500],              # texte tronqué à 500 caractères
             error_message=None if status != DocumentStatus.FAILED else "Qualité scan insuffisante",
         )
 
     except Exception as exc:
+        # Toute erreur inattendue produit un résultat "FAILED" au lieu de planter le worker
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         return ProcessingResult(
             doc_id=doc.id,

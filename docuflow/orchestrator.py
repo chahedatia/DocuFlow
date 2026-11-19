@@ -17,9 +17,10 @@ import time
 from typing import Any, Deque, Dict, List, Optional
 
 from docuflow.config import DocuFlowConfig, config as default_config
-from docuflow.dashboard.server import DashboardServer
+from docuflow.captureflow_ui.server import DashboardServer
 from docuflow.ingestion.folder_watcher import FolderWatcher
-from docuflow.ingestion.socket_server import ThreadedSocketServer, ThreadedUDPServer
+from docuflow.ingestion.tcp_server import ThreadedSocketServer
+from docuflow.ingestion.udp_server import ThreadedUDPServer
 from docuflow.models import Document, DocumentStatus, ProcessingResult, SystemMetrics, WorkerState
 from docuflow.notifications.event_bus import AsyncEventBus
 from docuflow.pipeline.supervisor import ProcessSupervisor
