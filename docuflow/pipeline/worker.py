@@ -88,7 +88,6 @@ class DocumentWorker(mp.Process):
 
     # Méthode principale exécutée automatiquement lorsque le processus démarre via .start()
     def run(self) -> None:
-        # Docstring décrivant la boucle principale du worker
         """Boucle principale d'exécution du worker."""
         # Récupération du PID du processus courant (non réutilisé ensuite dans cette méthode)
         pid = os.getpid()

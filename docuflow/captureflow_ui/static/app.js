@@ -25,6 +25,9 @@ let stagedFileContent = "";
 let stagedFileBase64 = "";
 let stagedFileSizeKb = 12;
 
+// File de staging locale : documents prêts à lancer en batch
+let stagingQueue = [];   // [{filename, size_kb, payload}, ...]
+
 /**
  * Initialisation au chargement de la page :
  * - ouvre le flux temps réel (SSE)
@@ -134,6 +137,12 @@ function handleIncomingEvent(evt) {
   } else if (evt.type === "LOCK_TOGGLED") {
     // Le verrou d'indexation a été activé/désactivé
     updateLockUI(evt.data.lock_enabled);
+  } else if (evt.type === "DOC_STAGED") {
+    // Un document vient d'être mis en zone de staging
+    updateStagingUI(evt.data.staged_count || 0, evt.data.filename, 0);
+  } else if (evt.type === "OCR_BATCH_LAUNCHED") {
+    // Le batch OCR a été lancé : tous les docs ont été soumis aux workers
+    fetchStatus();
   }
 }
 
@@ -179,6 +188,8 @@ async function fetchStatus() {
         data.index_stats.race_condition_gap,
       );
     }
+    // Synchronisation du compteur de staging
+    syncStagingCount(data);
   } catch (e) {
     // Erreur réseau ignorée : le prochain cycle réessaiera
     console.warn("Erreur fetchStatus:", e);
@@ -975,4 +986,185 @@ function copyOcrText() {
 function clearLogs() {
   const box = document.getElementById("logStreamBox");
   if (box) box.innerHTML = "";
+}
+
+/* ========================================================================= */
+/*  ZONE DE STAGING : Upload groupé + Lancement OCR batch                   */
+/* ========================================================================= */
+
+/**
+ * Gère la sélection de fichiers pour le staging (Tableau de bord & Laboratoire).
+ * Chaque fichier est lu en Base64 et ajouté à la file locale `stagingQueue`,
+ * puis posté sur /api/documents/stage (zone d'attente côté serveur).
+ */
+async function handleStagingFileSelect(event) {
+  const files = Array.from(event.target.files || []);
+  if (!files.length) return;
+
+  for (const file of files) {
+    await stageOneFile(file);
+  }
+  event.target.value = ""; // reset input pour permettre re-sélection
+}
+
+/**
+ * Encode un fichier en Base64 et l'envoie au backend sur /api/documents/stage.
+ * Met à jour le compteur et la liste visuelle.
+ */
+async function stageOneFile(file) {
+  const sizeKb = Math.max(1, Math.round(file.size / 1024));
+  const lowerName = file.name.toLowerCase();
+
+  let clientGuess = "Client";
+  if (lowerName.includes("peugeot"))  clientGuess = "Peugeot";
+  else if (lowerName.includes("renault")) clientGuess = "Renault";
+  else if (lowerName.includes("ahmed"))   clientGuess = "Ahmed";
+  else if (lowerName.includes("total"))   clientGuess = "TotalEnergies";
+
+  let docType = "standard";
+  if (lowerName.includes("facture"))  docType = "facture";
+  else if (lowerName.includes("contrat")) docType = "contrat";
+  else if (lowerName.includes("ticket"))  docType = "ticket";
+
+  // Lecture Base64
+  const base64Data = await new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const dataUrl = e.target.result || "";
+      resolve(dataUrl.includes(",") ? dataUrl.split(",")[1] : "");
+    };
+    reader.readAsDataURL(file);
+  });
+
+  const payload = {
+    filename: file.name,
+    client_name: clientGuess,
+    doc_type: docType,
+    channel: "Dossier",
+    size_kb: sizeKb,
+    content: `Fichier ${file.name} en attente d'OCR (${sizeKb} KB).`,
+    file_base64: base64Data,
+    amount_str: docType === "facture" ? `${Math.floor(Math.random() * 800 + 100)},00 €` : null,
+    should_crash: lowerName.includes("crash") || lowerName.includes("poison"),
+  };
+
+  try {
+    const res = await fetch("/api/documents/stage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    updateStagingUI(data.staged_count, file.name, sizeKb);
+  } catch (err) {
+    console.error("Erreur staging:", err);
+  }
+}
+
+/**
+ * Met à jour tous les affichages de la file de staging :
+ * - Compteur dans le bouton "Lancer l'OCR"
+ * - Badge orange dans le titre
+ * - Ligne dans la liste visuelle
+ * - Badge du labo
+ */
+function updateStagingUI(count, lastFilename, sizeKb) {
+  // Compteur dans le bouton "Lancer l'OCR" (Tableau de bord)
+  const countEl = document.getElementById("stagingCount");
+  if (countEl) countEl.innerText = count;
+
+  // Bouton "Lancer l'OCR" activé ou non
+  const btnLaunch = document.getElementById("btnLaunchOCR");
+  if (btnLaunch) {
+    btnLaunch.disabled = count === 0;
+    btnLaunch.style.opacity = count === 0 ? "0.5" : "1";
+  }
+
+  // Badge orange dans le titre du panneau
+  const badge = document.getElementById("stagingBadge");
+  if (badge) {
+    badge.innerText = count;
+    badge.style.display = count > 0 ? "inline-block" : "none";
+  }
+
+  // Compteur du Laboratoire
+  const labCount = document.getElementById("labStagingCount");
+  if (labCount) labCount.innerText = count;
+
+  // Message vide / liste
+  const emptyEl = document.getElementById("stagingEmpty");
+  if (emptyEl) emptyEl.style.display = count === 0 ? "block" : "none";
+
+  // Ajout d'une ligne dans la liste visuelle
+  if (lastFilename) {
+    const queueEl = document.getElementById("stagingQueue");
+    if (queueEl) {
+      const row = document.createElement("div");
+      row.style.cssText =
+        "display:flex; align-items:center; gap:10px; padding:8px 12px;" +
+        "background:#f8fafc; border-radius:8px; border:1px solid #e2e8f0; font-size:13px;";
+      row.innerHTML = `
+        <span>📄</span>
+        <span style="flex:1; font-weight:600; color:#1e293b;">${lastFilename}</span>
+        <span style="color:#64748b;">${sizeKb} KB</span>
+        <span style="background:#fef3c7; color:#b45309; padding:2px 8px; border-radius:12px; font-size:11px; font-weight:700;">EN ATTENTE</span>
+      `;
+      // On retire le message vide si présent, puis on ajoute la ligne
+      const empty = queueEl.querySelector("#stagingEmpty");
+      if (empty) empty.style.display = "none";
+      queueEl.appendChild(row);
+    }
+  }
+}
+
+/**
+ * Soumet tous les documents stagés au backend d'un seul clic.
+ * Le backend les envoie en masse aux workers multiprocessing.
+ */
+async function launchStagedOCR() {
+  const countEl = document.getElementById("stagingCount");
+  const count = parseInt(countEl ? countEl.innerText : "0");
+  if (count === 0) {
+    alert("Aucun document en file d'attente. Ajoutez d'abord des fichiers.");
+    return;
+  }
+
+  try {
+    const res = await fetch("/api/ocr/launch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json();
+
+    // Réinitialisation de l'UI de staging
+    const queueEl = document.getElementById("stagingQueue");
+    if (queueEl) {
+      queueEl.innerHTML = `<div class="empty-state" id="stagingEmpty" style="font-size:13px; padding:20px; text-align:center; color:var(--text-muted);">
+        Aucun document en attente — ajoutez des fichiers puis cliquez sur "Lancer l'OCR"
+      </div>`;
+    }
+    updateStagingUI(0, null, 0);
+
+    // Résultat dans le Laboratoire Scène 3
+    const labBox = document.getElementById("labBatchBox");
+    const labResult = document.getElementById("labBatchResult");
+    if (labBox && labResult) {
+      labBox.style.display = "block";
+      labResult.innerText = `${data.count} documents soumis simultanément aux workers ! 🎉`;
+    }
+
+    fetchStatus();
+  } catch (err) {
+    alert("Erreur lancement OCR: " + err);
+  }
+}
+
+/**
+ * Synchronise le compteur de staging avec l'état serveur (en cas de rechargement).
+ */
+function syncStagingCount(statusData) {
+  const staged = statusData.staged_documents || [];
+  const count = staged.length;
+  updateStagingUI(count, null, 0);
 }

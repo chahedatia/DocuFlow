@@ -42,6 +42,10 @@ class DocuFlowOrchestrator:
         self._total_failed: int = 0
         self._metrics_lock = threading.Lock()
 
+        # Zone de staging : documents uploadés en attente d'un lancement OCR manuel
+        self._staged_documents: Dict[str, Document] = {}
+        self._staging_lock = threading.Lock()
+
         self._recent_completions: Deque[float] = deque()
 
         # 1. Bus d'événements
@@ -123,6 +127,86 @@ class DocuFlowOrchestrator:
 
         self.supervisor.submit_document(document)
 
+    # ------------------------------------------------------------------
+    # Zone de Staging : upload ➜ attente ➜ lancement OCR en batch
+    # ------------------------------------------------------------------
+
+    def stage_document(self, document: Document, source: Optional[str] = None) -> None:
+        """Place un document en zone d'attente (STAGED) sans le soumettre aux workers.
+
+        Le document reste en mémoire jusqu'à ce que l'utilisateur déclenche
+        explicitement `launch_staged_ocr()`. Cela permet d'uploader N fichiers
+        puis de les envoyer tous en même temps aux workers multiprocessing.
+        """
+        if source:
+            document.channel = source
+        document.status = DocumentStatus.STAGED
+
+        with self._staging_lock:
+            self._staged_documents[document.id] = document
+
+        event_data = {
+            "doc_id": document.id,
+            "filename": document.filename,
+            "source": document.channel,
+            "status": DocumentStatus.STAGED.value,
+            "staged_count": len(self._staged_documents),
+        }
+        self.audit_logger.log_event("DOCUMENT_STAGED", event_data)
+        self.event_bus.publish_from_thread("DOC_STAGED", event_data)
+        self.dashboard_server.broadcast_event("DOC_STAGED", event_data)
+        logger.info("📥 Document stagé [%s] – %d en attente", document.filename, len(self._staged_documents))
+
+    def get_staged_documents(self) -> List[Document]:
+        """Retourne la liste des documents actuellement en zone d'attente."""
+        with self._staging_lock:
+            return list(self._staged_documents.values())
+
+    def launch_staged_ocr(self) -> int:
+        """Soumet tous les documents stagés au pipeline multiprocessing en une seule opération.
+
+        Returns:
+            Nombre de documents soumis.
+        """
+        with self._staging_lock:
+            docs = list(self._staged_documents.values())
+            self._staged_documents.clear()
+
+        if not docs:
+            return 0
+
+        logger.info("🚀 Lancement OCR batch : %d documents soumis simultanément aux workers", len(docs))
+
+        for doc in docs:
+            doc.status = DocumentStatus.INGESTED
+            with self._metrics_lock:
+                self._total_ingested += 1
+
+            self.audit_logger.log_event("DOCUMENT_INGESTED", {
+                "doc_id": doc.id,
+                "filename": doc.filename,
+                "source": doc.channel,
+                "pages": doc.pages,
+                "batch": True,
+            })
+
+            event_data = {
+                "doc_id": doc.id,
+                "filename": doc.filename,
+                "source": doc.channel,
+                "status": doc.status.value,
+            }
+            self.event_bus.publish_from_thread("DOC_INGESTED", event_data)
+            self.dashboard_server.broadcast_event("DOC_INGESTED", event_data)
+            self.supervisor.submit_document(doc)
+
+        # Annonce globale du lancement du batch
+        batch_event = {"count": len(docs), "filenames": [d.filename for d in docs]}
+        self.event_bus.publish_from_thread("OCR_BATCH_LAUNCHED", batch_event)
+        self.dashboard_server.broadcast_event("OCR_BATCH_LAUNCHED", batch_event)
+
+        return len(docs)
+
     def _results_collector_loop(self) -> None:
         """Consomme les résultats depuis la file IPC multiprocessing."""
         while not self._stop_event.is_set():
@@ -199,10 +283,15 @@ class DocuFlowOrchestrator:
         crashed_count = sum(1 for w in workers_telemetry if w.state.value in (WorkerState.CRASHED.value, WorkerState.RESTARTING.value))
         active_count = sum(1 for w in workers_telemetry if w.state.value in (WorkerState.IDLE.value, WorkerState.BUSY.value, WorkerState.STARTING.value))
 
+        with self._staging_lock:
+            staged_count = len(self._staged_documents)
+            staged_docs_list = [d.to_dict() for d in self._staged_documents.values()]
+
         metrics = SystemMetrics(
             total_ingested=ingested,
             total_processed=processed,
             total_failed=failed,
+            total_staged=staged_count,
             queue_pending=q_size,
             active_workers=active_count,
             crashed_workers=crashed_count,
@@ -217,6 +306,7 @@ class DocuFlowOrchestrator:
             "workers": [w.to_dict() for w in workers_telemetry],
             "index_stats": index_stats,
             "documents": [d.to_dict() for d in all_docs[:50]],
+            "staged_documents": staged_docs_list,
             "channels": {
                 "tcp_pct": round((tcp_count / total_docs_count) * 100),
                 "dossier_pct": round((dossier_count / total_docs_count) * 100),

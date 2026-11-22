@@ -179,6 +179,86 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             self.orchestrator.index.clear()
             self._send_json({"status": "CLEARED"})
 
+        elif path == "/api/documents/stage":
+            # ---------------------------------------------------------------
+            # STAGING : reçoit un document et le place en zone d'attente OCR
+            # Le document N'EST PAS encore soumis aux workers multiprocessing.
+            # L'utilisateur doit ensuite cliquer sur "Lancer l'OCR" (POST /api/ocr/launch).
+            # ---------------------------------------------------------------
+            filename  = body.get("filename") or "document_stage.pdf"
+            content   = body.get("content") or ""
+            client_name = body.get("client_name") or ""
+            doc_type  = body.get("doc_type") or "standard"
+            channel   = body.get("channel") or "Dossier"
+            amount    = body.get("amount_str")
+            size_kb   = int(body.get("size_kb", 12))
+            pages     = max(1, int(body.get("pages", max(1, size_kb // 15 + 1))))
+            should_crash = bool(body.get("should_crash", False))
+            file_base64  = body.get("file_base64")
+
+            if not content.strip():
+                content = (
+                    f"Document stagé en attente d'OCR : {filename}\n"
+                    f"Client : {client_name or 'Entreprise Partenaire'}\n"
+                    f"Catégorie : {doc_type}\n"
+                    f"Montant : {amount or 'Non spécifié'}\n"
+                    f"Taille : {size_kb} KB. Traitement OCR différé."
+                )
+
+            # Sauvegarde physique optionnelle du fichier
+            dest_file = self.orchestrator.config.PROCESSED_DIR / filename
+            try:
+                if file_base64:
+                    import base64 as _b64
+                    dest_file.write_bytes(_b64.b64decode(file_base64))
+                else:
+                    dest_file.write_text(content, encoding="utf-8", errors="replace")
+            except Exception as e:
+                logger.warning("Échec sauvegarde fichier stagé: %s", e)
+
+            doc = Document(
+                filename=filename,
+                source_path=str(dest_file.resolve()),
+                content=content,
+                client_name=client_name or None,
+                doc_type=doc_type,
+                channel=channel,
+                amount_str=amount,
+                pages=pages,
+                size_kb=size_kb,
+                should_crash=should_crash,
+                status=DocumentStatus.STAGED,
+            )
+
+            self.orchestrator.stage_document(doc, source=channel)
+            staged = self.orchestrator.get_staged_documents()
+
+            self._send_json({
+                "status": "STAGED",
+                "doc_id": doc.id,
+                "filename": filename,
+                "staged_count": len(staged),
+                "message": f"Document mis en file d'attente OCR ({len(staged)} en attente)",
+            })
+
+        elif path == "/api/ocr/launch":
+            # ---------------------------------------------------------------
+            # LANCEMENT BATCH : soumet tous les documents stagés en une fois
+            # C'est ici que le multiprocessing entre en jeu : les N workers
+            # reçoivent chacun un document et travaillent en parallèle.
+            # ---------------------------------------------------------------
+            count = self.orchestrator.launch_staged_ocr()
+            self._send_json({
+                "status": "LAUNCHED",
+                "count": count,
+                "message": f"{count} document(s) soumis simultanément aux workers multiprocessing !",
+            })
+
+        elif path == "/api/staged":
+            # Retourne la liste des documents en zone de staging
+            staged = self.orchestrator.get_staged_documents()
+            self._send_json([d.to_dict() for d in staged])
+
         else:
             self.send_error(404, "Endpoint non trouvé")
 

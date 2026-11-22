@@ -211,6 +211,28 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- PANNEAU STAGING OCR -->
+                <div class="panel-card" id="stagingPanel" style="margin-top: 16px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+                        <div>
+                            <h3 style="margin: 0;">📥 File d'Attente OCR <span class="nav-badge" id="stagingBadge" style="display:none; background:#f59e0b;">0</span></h3>
+                            <p style="font-size: 12px; color: var(--text-muted); margin: 4px 0 0;">Uploadez plusieurs fichiers, puis lancez l'OCR en une seule fois pour observer le multiprocessing.</p>
+                        </div>
+                        <div style="display: flex; gap: 8px;">
+                            <input type="file" id="stagingFileInput" style="display:none;" multiple onchange="handleStagingFileSelect(event)">
+                            <button class="btn btn-outline" onclick="document.getElementById('stagingFileInput').click()">📁 Ajouter fichier(s)</button>
+                            <button class="btn btn-primary" id="btnLaunchOCR" onclick="launchStagedOCR()" disabled style="opacity:0.5;">
+                                🚀 Lancer l'OCR (<span id="stagingCount">0</span> docs)
+                            </button>
+                        </div>
+                    </div>
+                    <div id="stagingQueue" style="display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto;">
+                        <div class="empty-state" id="stagingEmpty" style="font-size: 13px; padding: 20px; text-align: center; color: var(--text-muted);">
+                            Aucun document en attente — ajoutez des fichiers puis cliquez sur "Lancer l'OCR"
+                        </div>
+                    </div>
+                </div>
             </section>
 
             <!-- VUE : WORKERS (Supervision de processus) -->
@@ -285,6 +307,27 @@
                         <div class="lab-action-box">
                             <button class="btn btn-danger" onclick="killWorker(0)">💥 Tuer Worker #0 (SIGKILL)</button>
                             <button class="btn btn-outline" onclick="injectBatch(20, true)">Injecter lot avec document poison</button>
+                        </div>
+                    </div>
+
+                    <div class="lab-card" style="border-top: 3px solid #7c3aed;">
+                        <div class="lab-card-header">
+                            <span class="lab-tag" style="background:#ede9fe; color:#7c3aed;">Scène 3 : Parallelisme Batch OCR</span>
+                            <h3>Multiprocessing sans GIL</h3>
+                        </div>
+                        <p class="lab-desc">
+                            Uploadez plusieurs documents dans la <strong>File d'Attente OCR</strong>, puis lancez-les tous en même temps.
+                            Observez les <strong>N workers passer simultanément à BUSY</strong> — c'est le multiprocessing en action,
+                            chaque processus contournant le GIL sur son propre cœur CPU.
+                        </p>
+                        <div class="lab-action-box">
+                            <input type="file" id="labStagingInput" style="display:none;" multiple onchange="handleStagingFileSelect(event)">
+                            <button class="btn btn-outline" style="border-color:#7c3aed; color:#7c3aed;" onclick="document.getElementById('labStagingInput').click()">📁 Staguer des fichiers</button>
+                            <button class="btn btn-primary" style="background:#7c3aed;" onclick="launchStagedOCR()">🚀 Lancer OCR batch (<span id="labStagingCount">0</span> docs)</button>
+                        </div>
+                        <div class="lab-metric-box" id="labBatchBox" style="display:none; margin-top: 10px;">
+                            <span>Dernière opération batch :</span>
+                            <strong id="labBatchResult">—</strong>
                         </div>
                     </div>
                 </div>

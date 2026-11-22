@@ -50,49 +50,43 @@ async def send_single_document(
     host: str,
     port: int,
     doc_payload: Dict,
-    semaphore: asyncio.Semaphore,
 ) -> Optional[Dict]:
-    """Envoie un document unique via une coroutine asynchrone avec contrôle de concurrence."""
-    # Le sémaphore limite le nombre de connexions ouvertes en même temps
-    async with semaphore:
-        try:
-            # Ouverture de la connexion TCP (sans bloquer les autres coroutines)
-            reader, writer = await asyncio.open_connection(host, port)
+    """Envoie un document unique via une coroutine asynchrone."""
+    try:
+        # Ouverture de la connexion TCP (sans bloquer les autres coroutines)
+        reader, writer = await asyncio.open_connection(host, port)
 
-            # Sérialisation et encadrement avec préfixe de taille 4 octets
-            # ("!I" = entier non signé de 4 octets, ordre réseau) pour que le
-            # serveur sache combien d'octets lire
-            body_bytes = json.dumps(doc_payload).encode("utf-8")
-            header = struct.pack("!I", len(body_bytes))
-            writer.write(header + body_bytes)
-            await writer.drain()  # attend que les données soient bien envoyées
+        # Sérialisation et encadrement avec préfixe de taille 4 octets
+        # ("!I" = entier non signé de 4 octets, ordre réseau) pour que le
+        # serveur sache combien d'octets lire
+        body_bytes = json.dumps(doc_payload).encode("utf-8")
+        header = struct.pack("!I", len(body_bytes))
+        writer.write(header + body_bytes)
+        await writer.drain()  # attend que les données soient bien envoyées
 
-            # Lecture de l'acquittement (même format : 4 octets de taille + JSON)
-            ack_header = await reader.readexactly(4)
-            ack_len = struct.unpack("!I", ack_header)[0]
-            ack_body = await reader.readexactly(ack_len)
-            ack_data = json.loads(ack_body.decode("utf-8"))
+        # Lecture de l'acquittement (même format : 4 octets de taille + JSON)
+        ack_header = await reader.readexactly(4)
+        ack_len = struct.unpack("!I", ack_header)[0]
+        ack_body = await reader.readexactly(ack_len)
+        ack_data = json.loads(ack_body.decode("utf-8"))
 
-            # Fermeture propre de la connexion
-            writer.close()
-            await writer.wait_closed()
-            return ack_data
+        # Fermeture propre de la connexion
+        writer.close()
+        await writer.wait_closed()
+        return ack_data
 
-        except Exception as exc:
-            # Toute erreur (connexion refusée, timeout...) est renvoyée sans planter le lot
-            return {"status": "ERROR", "error": str(exc)}
+    except Exception as exc:
+        # Toute erreur (connexion refusée, timeout...) est renvoyée sans planter le lot
+        return {"status": "ERROR", "error": str(exc)}
 
 
 async def run_async_batch_ingestion(
     host: str = "127.0.0.1",
     port: int = 9099,
     count: int = 100,
-    max_concurrency: int = 50,
     inject_crash: bool = False,
 ) -> Dict:
     """Orchestre l'envoi concurrent d'un lot massif de documents via asyncio.gather()."""
-    # Limite le nombre de sockets simultanées à max_concurrency
-    semaphore = asyncio.Semaphore(max_concurrency)
     tasks: List[asyncio.Task] = []
     start_time = time.perf_counter()
 
@@ -123,7 +117,7 @@ async def run_async_batch_ingestion(
         # Planifie l'envoi comme tâche asynchrone (démarre dès que possible)
         tasks.append(
             asyncio.create_task(
-                send_single_document(host, port, payload, semaphore)
+                send_single_document(host, port, payload)
             )
         )
 
@@ -154,19 +148,17 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Hôte TCP DocuFlow")
     parser.add_argument("--port", type=int, default=9099, help="Port TCP DocuFlow")
     parser.add_argument("--count", type=int, default=100, help="Nombre de documents à injecter")
-    parser.add_argument("--concurrency", type=int, default=50, help="Nombre max de sockets concurrentes")
     parser.add_argument("--crash", action="store_true", help="Injecter un document empoisonné provoquant un crash")
 
     args = parser.parse_args()
 
-    print(f"\n🚀 Lancement de l'injection asynchrone ({args.count} documents via {args.concurrency} flux)...")
+    print(f"\n🚀 Lancement de l'injection asynchrone ({args.count} documents)...")
     # asyncio.run démarre la boucle d'événements et exécute le lot jusqu'à la fin
     stats = asyncio.run(
         run_async_batch_ingestion(
             host=args.host,
             port=args.port,
             count=args.count,
-            max_concurrency=args.concurrency,
             inject_crash=args.crash,
         )
     )

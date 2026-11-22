@@ -17,6 +17,7 @@ import uuid
 
 class DocumentStatus(str, Enum):
     """Cycle de vie d'un document dans le pipeline."""
+    STAGED = "STAGED"         # En attente : uploadé mais pas encore soumis à l'OCR
     INGESTED = "INGESTED"
     QUEUED = "QUEUED"
     PROCESSING = "PROCESSING"
@@ -67,6 +68,7 @@ class Document:
             "created_at": self.created_at,
             "status": self.status.value,
             "should_crash": self.should_crash,
+            "source_path": self.source_path,
         }
 
 
@@ -144,6 +146,7 @@ class SystemMetrics:
     total_ingested: int = 0
     total_processed: int = 0
     total_failed: int = 0
+    total_staged: int = 0         # Documents en zone d'attente OCR (STAGED)
     queue_pending: int = 0
     active_workers: int = 0
     crashed_workers: int = 0
@@ -158,6 +161,7 @@ class SystemMetrics:
             "total_ingested": self.total_ingested,
             "total_processed": self.total_processed,
             "total_failed": self.total_failed,
+            "total_staged": self.total_staged,
             "queue_pending": self.queue_pending,
             "active_workers": self.active_workers,
             "crashed_workers": self.crashed_workers,

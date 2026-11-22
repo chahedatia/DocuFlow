@@ -43,7 +43,7 @@ class ProcessSupervisor:
 
         # Files d'entrée dédiées par worker : évite la corruption de sémaphore en cas de SIGKILL
         # (si un processus meurt en tenant une file partagée, elle peut rester bloquée
-        # pour tous les autres : une file par worker limite la panne à un seul)
+         # pour tous les autres : une file par worker limite la panne à un seul)
         self.worker_queues: Dict[int, mp.Queue] = {}
         # Index du prochain worker à servir (distribution tournante)
         self._rr_index = 0
