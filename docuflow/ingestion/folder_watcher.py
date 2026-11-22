@@ -12,9 +12,8 @@ class FolderWatcher(threading.Thread):
         threading.Thread.__init__(self)
         self.config = config
         self.on_document_received = on_document_received
-        self._arret = False          # variable d'arrêt (diapo 76)
-        self.daemon = True           # thread démon (diapo 78)
-
+        self._arret = False          # variable d'arrêt
+        self.daemon = True           
     def run(self):
         print("Surveillance démarrée")
         while not self._arret:

@@ -1,69 +1,47 @@
-"""Orchestrateur central du système DocuFlow.
-
-Assemble et coordonne tous les sous-systèmes concurrents :
-- Superviseur Multiprocessing (calcul CPU lourd)
-- Serveur Sockets TCP multithreadé (ingestion réseau)
-- Surveillance de dossiers I/O (Watcher thread)
-- Index inversé thread-safe (mémoire partagée avec verrou réentrant)
-- Logger d'audit asynchrone sur thread dédié (disque)
-- Serveur HTTP Dashboard et flux temps réel SSE (CaptureFlow UI)
-"""
-
-from collections import deque
-import logging
 import random
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional
 
-from docuflow.config import DocuFlowConfig, config as default_config
+from docuflow.config import config as default_config
 from docuflow.captureflow_ui.server import DashboardServer
 from docuflow.ingestion.folder_watcher import FolderWatcher
 from docuflow.ingestion.tcp_server import ThreadedSocketServer
 from docuflow.ingestion.udp_server import ThreadedUDPServer
-from docuflow.models import Document, DocumentStatus, ProcessingResult, SystemMetrics, WorkerState
+from docuflow.models import Document, DocumentStatus, SystemMetrics, WorkerState
 from docuflow.notifications.event_bus import AsyncEventBus
 from docuflow.pipeline.supervisor import ProcessSupervisor
 from docuflow.storage.audit_logger import AsyncAuditLogger
 from docuflow.storage.index import ThreadSafeDocumentIndex
 
-logger = logging.getLogger("DocuFlow.Orchestrator")
-
 
 class DocuFlowOrchestrator:
-    """Chef d'orchestre fédérant l'ensemble des modules concurrents."""
+    """Chef d'orchestre : crée, démarre et arrête tous les modules."""
 
-    def __init__(self, config: DocuFlowConfig = default_config) -> None:
+    def __init__(self, config=default_config):
         self.config = config
         self.config.ensure_directories()
 
-        self._total_ingested: int = 0
-        self._total_processed: int = 0
-        self._total_failed: int = 0
+        # Compteurs partagés entre threads -> protégés par un Lock
+        self._total_ingested = 0
+        self._total_processed = 0
+        self._total_failed = 0
         self._metrics_lock = threading.Lock()
 
-        # Zone de staging : documents uploadés en attente d'un lancement OCR manuel
-        self._staged_documents: Dict[str, Document] = {}
+        # Documents en attente d'un lancement OCR manuel (zone de staging)
+        self._staged_documents = {}
         self._staging_lock = threading.Lock()
 
-        self._recent_completions: Deque[float] = deque()
+        # Dates (time.time()) des derniers documents traités, pour calculer le débit
+        self._recent_completions = []
 
-        # 1. Bus d'événements
+        # Les modules
         self.event_bus = AsyncEventBus(history_size=60)
-
-        # 2. Index inversé en mémoire partagée
         self.index = ThreadSafeDocumentIndex(use_lock=self.config.USE_INDEX_LOCK)
-
-        # 3. Journal d'audit sur disque
         self.audit_logger = AsyncAuditLogger(self.config.LOGS_DIR / "audit.log")
-
-        # 4. Superviseur et workers multiprocessing
         self.supervisor = ProcessSupervisor(
             config=self.config,
             on_event_callback=self._handle_supervisor_event,
         )
-
-        # 5. Serveurs d'ingestion réseau Sockets TCP & UDP
         self.socket_server = ThreadedSocketServer(
             config=self.config,
             on_document_received=self.ingest_document,
@@ -72,229 +50,207 @@ class DocuFlowOrchestrator:
             config=self.config,
             on_document_received=self.ingest_document,
         )
-
-        # 6. Surveillance du système de fichiers
         self.folder_watcher = FolderWatcher(
             config=self.config,
             on_document_received=self.ingest_document,
         )
-
-        # 7. Serveur Web Dashboard & SSE
         self.dashboard_server = DashboardServer(
             host=self.config.DASHBOARD_HOST,
             port=self.config.DASHBOARD_PORT,
             orchestrator=self,
         )
 
-        self._collector_thread: Optional[threading.Thread] = None
-        self._telemetry_thread: Optional[threading.Thread] = None
+        self._collector_thread = None
+        self._telemetry_thread = None
         self._is_running = False
-        self._stop_event = threading.Event()
+        self._arret = False     # variable d'arrêt des deux threads internes
 
-    def _seed_initial_mock_documents(self) -> None:
-        """Initialise l'index à vide (pas de fausses données de démonstration)."""
-        pass
-
-    def _handle_supervisor_event(self, event_type: str, data: dict) -> None:
-        """Transmet les alertes du superviseur au bus et à l'audit."""
-        self.audit_logger.log_event(event_type, data)
+    def _publier(self, event_type, data):
+        """Envoie un événement au bus et au dashboard."""
         self.event_bus.publish_from_thread(event_type, data)
         self.dashboard_server.broadcast_event(event_type, data)
 
-    def ingest_document(self, document: Document, source: Optional[str] = None) -> None:
-        """Point d'entrée universel pour l'ingestion d'un document."""
+    def _handle_supervisor_event(self, event_type, data):
+        """Appelée par le superviseur (démarrage, crash, résurrection d'un worker)."""
+        self.audit_logger.log_event(event_type, data)
+        self._publier(event_type, data)
+
+    def ingest_document(self, document, source=None, batch=False):
+        """Point d'entrée de tous les documents : compte, journalise, annonce et envoie aux workers."""
         if source:
             document.channel = source
 
         with self._metrics_lock:
             self._total_ingested += 1
 
-        self.audit_logger.log_event("DOCUMENT_INGESTED", {
+        infos = {
             "doc_id": document.id,
             "filename": document.filename,
             "source": document.channel,
             "pages": document.pages,
-        })
+        }
+        if batch:
+            infos["batch"] = True
+        self.audit_logger.log_event("DOCUMENT_INGESTED", infos)
 
-        event_data = {
+        self._publier("DOC_INGESTED", {
             "doc_id": document.id,
             "filename": document.filename,
             "source": document.channel,
             "status": document.status.value,
-        }
-        self.event_bus.publish_from_thread("DOC_INGESTED", event_data)
-        self.dashboard_server.broadcast_event("DOC_INGESTED", event_data)
+        })
 
         self.supervisor.submit_document(document)
 
-    # ------------------------------------------------------------------
-    # Zone de Staging : upload ➜ attente ➜ lancement OCR en batch
-    # ------------------------------------------------------------------
+    # ---------- Zone de staging : upload -> attente -> lancement OCR ----------
 
-    def stage_document(self, document: Document, source: Optional[str] = None) -> None:
-        """Place un document en zone d'attente (STAGED) sans le soumettre aux workers.
-
-        Le document reste en mémoire jusqu'à ce que l'utilisateur déclenche
-        explicitement `launch_staged_ocr()`. Cela permet d'uploader N fichiers
-        puis de les envoyer tous en même temps aux workers multiprocessing.
-        """
+    def stage_document(self, document, source=None):
+        """Met un document en attente (STAGED) sans l'envoyer aux workers."""
         if source:
             document.channel = source
         document.status = DocumentStatus.STAGED
 
         with self._staging_lock:
             self._staged_documents[document.id] = document
+            nb_staged = len(self._staged_documents)
 
-        event_data = {
+        infos = {
             "doc_id": document.id,
             "filename": document.filename,
             "source": document.channel,
             "status": DocumentStatus.STAGED.value,
-            "staged_count": len(self._staged_documents),
+            "staged_count": nb_staged,
         }
-        self.audit_logger.log_event("DOCUMENT_STAGED", event_data)
-        self.event_bus.publish_from_thread("DOC_STAGED", event_data)
-        self.dashboard_server.broadcast_event("DOC_STAGED", event_data)
-        logger.info("📥 Document stagé [%s] – %d en attente", document.filename, len(self._staged_documents))
+        self.audit_logger.log_event("DOCUMENT_STAGED", infos)
+        self._publier("DOC_STAGED", infos)
+        print("Document en attente :", document.filename, "-", nb_staged, "au total")
 
-    def get_staged_documents(self) -> List[Document]:
-        """Retourne la liste des documents actuellement en zone d'attente."""
+    def get_staged_documents(self):
         with self._staging_lock:
             return list(self._staged_documents.values())
 
-    def launch_staged_ocr(self) -> int:
-        """Soumet tous les documents stagés au pipeline multiprocessing en une seule opération.
-
-        Returns:
-            Nombre de documents soumis.
-        """
+    def launch_staged_ocr(self):
+        """Envoie tous les documents en attente aux workers. Retourne leur nombre."""
         with self._staging_lock:
             docs = list(self._staged_documents.values())
             self._staged_documents.clear()
 
-        if not docs:
+        if len(docs) == 0:
             return 0
 
-        logger.info("🚀 Lancement OCR batch : %d documents soumis simultanément aux workers", len(docs))
-
+        print("Lancement OCR :", len(docs), "documents")
         for doc in docs:
             doc.status = DocumentStatus.INGESTED
-            with self._metrics_lock:
-                self._total_ingested += 1
+            self.ingest_document(doc, batch=True)
 
-            self.audit_logger.log_event("DOCUMENT_INGESTED", {
-                "doc_id": doc.id,
-                "filename": doc.filename,
-                "source": doc.channel,
-                "pages": doc.pages,
-                "batch": True,
-            })
-
-            event_data = {
-                "doc_id": doc.id,
-                "filename": doc.filename,
-                "source": doc.channel,
-                "status": doc.status.value,
-            }
-            self.event_bus.publish_from_thread("DOC_INGESTED", event_data)
-            self.dashboard_server.broadcast_event("DOC_INGESTED", event_data)
-            self.supervisor.submit_document(doc)
-
-        # Annonce globale du lancement du batch
-        batch_event = {"count": len(docs), "filenames": [d.filename for d in docs]}
-        self.event_bus.publish_from_thread("OCR_BATCH_LAUNCHED", batch_event)
-        self.dashboard_server.broadcast_event("OCR_BATCH_LAUNCHED", batch_event)
-
+        self._publier("OCR_BATCH_LAUNCHED", {
+            "count": len(docs),
+            "filenames": [d.filename for d in docs],
+        })
         return len(docs)
 
-    def _results_collector_loop(self) -> None:
-        """Consomme les résultats depuis la file IPC multiprocessing."""
-        while not self._stop_event.is_set():
+    # ---------- Threads internes ----------
+
+    def _results_collector_loop(self):
+        """Récupère les résultats envoyés par les workers (file multiprocessing)."""
+        while not self._arret:
             try:
-                try:
-                    result: ProcessingResult = self.supervisor.result_queue.get(timeout=0.2)
-                except Exception:
+                if self.supervisor.result_queue.empty():
+                    time.sleep(0.2)
                     continue
 
+                result = self.supervisor.result_queue.get()
                 if result is None:
                     continue
 
                 self.index.add_result(result)
 
-                now = time.time()
                 with self._metrics_lock:
                     if result.status in (DocumentStatus.INDEXED, DocumentStatus.DUPLICATE):
                         self._total_processed += 1
-                        self._recent_completions.append(now)
+                        self._recent_completions.append(time.time())
                     else:
                         self._total_failed += 1
 
                 self.audit_logger.log_event("DOCUMENT_PROCESSED", result.to_dict())
+                self._publier("DOC_INDEXED", result.to_dict())
 
-                res_dict = result.to_dict()
-                self.event_bus.publish_from_thread("DOC_INDEXED", res_dict)
-                self.dashboard_server.broadcast_event("DOC_INDEXED", res_dict)
+            except Exception as e:
+                print("Erreur dans le collecteur de résultats :", e)
 
-            except Exception as exc:
-                if not self._stop_event.is_set():
-                    logger.error("Erreur dans le collecteur de résultats: %s", exc)
-
-    def _telemetry_loop(self) -> None:
-        """Calcule périodiquement les métriques agrégées."""
-        while not self._stop_event.is_set():
+    def _telemetry_loop(self):
+        """Toutes les secondes : nettoie le débit et diffuse l'état complet."""
+        while not self._arret:
             try:
-                cutoff = time.time() - 5.0
+                # Garder seulement les documents traités dans les 5 dernières secondes
+                limite = time.time() - 5.0
                 with self._metrics_lock:
-                    while self._recent_completions and self._recent_completions[0] < cutoff:
-                        self._recent_completions.popleft()
-                    current_rate = len(self._recent_completions) / 5.0
+                    self._recent_completions = [t for t in self._recent_completions if t >= limite]
 
-                full_status = self.get_full_status()
-                self.event_bus.publish_from_thread("METRICS_TICK", full_status)
-                self.dashboard_server.broadcast_event("METRICS_TICK", full_status)
+                self._publier("METRICS_TICK", self.get_full_status())
 
-            except Exception as exc:
-                logger.debug("Erreur télémétrie: %s", exc)
+            except Exception as e:
+                print("Erreur télémétrie :", e)
 
-            self._stop_event.wait(1.0)
+            time.sleep(1.0)
 
-    def get_full_status(self) -> Dict[str, Any]:
-        """Agrège l'état instantané complet de tous les sous-systèmes."""
-        cutoff = time.time() - 5.0
+    # ---------- État global ----------
+
+    def get_full_status(self):
+        """Rassemble l'état de tous les modules (pour le dashboard)."""
         with self._metrics_lock:
-            rate = len(self._recent_completions) / 5.0 if self._recent_completions else 0.0
+            rate = len(self._recent_completions) / 5.0
             ingested = self._total_ingested
             processed = self._total_processed
             failed = self._total_failed
 
-        workers_telemetry = self.supervisor.get_workers_telemetry()
+        workers = self.supervisor.get_workers_telemetry()
         index_stats = self.index.get_stats()
         all_docs = self.index.get_all_documents()
-        total_docs_count = len(all_docs) or 1
-        tcp_count = sum(1 for d in all_docs if (d.channel or "").upper() == "TCP")
-        dossier_count = sum(1 for d in all_docs if (d.channel or "").upper() in ("DOSSIER", "UPLOAD"))
-        udp_count = sum(1 for d in all_docs if (d.channel or "").upper() == "UDP")
 
+        # Répartition des documents par canal
+        tcp = 0
+        udp = 0
+        dossier = 0
+        for d in all_docs:
+            canal = (d.channel or "").upper()
+            if canal == "TCP":
+                tcp += 1
+            elif canal == "UDP":
+                udp += 1
+            elif canal == "DOSSIER" or canal == "UPLOAD":
+                dossier += 1
+        total = len(all_docs) or 1
+
+        # Nombre de documents en attente dans les files des workers
         try:
-            q_size = sum(q.qsize() for q in self.supervisor.worker_queues.values())
-        except (NotImplementedError, Exception):
-            q_size = max(0, ingested - processed - failed)
+            q_size = 0
+            for q in self.supervisor.worker_queues.values():
+                q_size += q.qsize()
+        except Exception:
+            q_size = max(0, ingested - processed - failed)   # qsize() absent sur macOS
 
-        crashed_count = sum(1 for w in workers_telemetry if w.state.value in (WorkerState.CRASHED.value, WorkerState.RESTARTING.value))
-        active_count = sum(1 for w in workers_telemetry if w.state.value in (WorkerState.IDLE.value, WorkerState.BUSY.value, WorkerState.STARTING.value))
+        # Workers plantés / actifs
+        crashed = 0
+        active = 0
+        for w in workers:
+            if w.state in (WorkerState.CRASHED, WorkerState.RESTARTING):
+                crashed += 1
+            elif w.state in (WorkerState.IDLE, WorkerState.BUSY, WorkerState.STARTING):
+                active += 1
 
         with self._staging_lock:
-            staged_count = len(self._staged_documents)
-            staged_docs_list = [d.to_dict() for d in self._staged_documents.values()]
+            nb_staged = len(self._staged_documents)
+            staged_list = [d.to_dict() for d in self._staged_documents.values()]
 
         metrics = SystemMetrics(
             total_ingested=ingested,
             total_processed=processed,
             total_failed=failed,
-            total_staged=staged_count,
+            total_staged=nb_staged,
             queue_pending=q_size,
-            active_workers=active_count,
-            crashed_workers=crashed_count,
+            active_workers=active,
+            crashed_workers=crashed,
             index_document_count=index_stats["total_documents_registered"],
             lock_enabled=index_stats["lock_enabled"],
             race_condition_gap=index_stats["race_condition_gap"],
@@ -303,19 +259,21 @@ class DocuFlowOrchestrator:
 
         return {
             "metrics": metrics.to_dict(),
-            "workers": [w.to_dict() for w in workers_telemetry],
+            "workers": [w.to_dict() for w in workers],
             "index_stats": index_stats,
             "documents": [d.to_dict() for d in all_docs[:50]],
-            "staged_documents": staged_docs_list,
+            "staged_documents": staged_list,
             "channels": {
-                "tcp_pct": round((tcp_count / total_docs_count) * 100),
-                "dossier_pct": round((dossier_count / total_docs_count) * 100),
-                "udp_pct": round((udp_count / total_docs_count) * 100),
-            }
+                "tcp_pct": round(tcp / total * 100),
+                "dossier_pct": round(dossier / total * 100),
+                "udp_pct": round(udp / total * 100),
+            },
         }
 
-    def inject_test_documents(self, count: int = 20, inject_crash: bool = False) -> None:
-        """Injecte un lot de documents de test."""
+    # ---------- Documents de test ----------
+
+    def inject_test_documents(self, count=20, inject_crash=False):
+        """Crée et envoie un lot de documents de test."""
         clients = ["Peugeot", "Renault", "Citroën", "TotalEnergies", "Ahmed", "EDF", "Sanofi"]
         types = [
             ("facture", 2, "Facture de révision et entretien périodique. Montant TTC : {amt}"),
@@ -327,38 +285,41 @@ class DocuFlowOrchestrator:
 
         for i in range(1, count + 1):
             client = random.choice(clients)
-            doc_type, pages, template = random.choice(types)
+            doc_type, pages, modele = random.choice(types)
             channel = random.choice(channels)
-            amount = f"{random.randint(45, 1850)},00 €" if doc_type == "facture" else None
-            doc_id = f"doc-{int(time.time() * 1000) % 100000:05d}-{i}"
-            crash = inject_crash and (i == 5)
 
-            filename = f"{doc_type}_{client.lower()}_{i:03d}.{'pdf' if doc_type == 'contrat' else 'txt'}"
+            amount = None
+            if doc_type == "facture":
+                amount = str(random.randint(45, 1850)) + ",00 €"
+
+            extension = "txt"
+            if doc_type == "contrat":
+                extension = "pdf"
 
             doc = Document(
-                id=doc_id,
-                filename=filename,
-                content=template.format(amt=amount or "0,00 €"),
+                id="doc-" + str(int(time.time() * 1000) % 100000) + "-" + str(i),
+                filename=doc_type + "_" + client.lower() + "_" + str(i) + "." + extension,
+                content=modele.format(amt=amount or "0,00 €"),
                 doc_type=doc_type,
                 pages=pages,
                 channel=channel,
                 client_name=client,
                 amount_str=amount,
                 size_kb=random.choice([2, 6, 12, 36, 48]),
-                should_crash=crash,
+                should_crash=(inject_crash and i == 5),
                 status=DocumentStatus.INGESTED,
             )
             self.ingest_document(doc, source=channel)
 
-    def start(self) -> None:
-        """Démarre l'ensemble des modules concurrents."""
+    # ---------- Démarrage / arrêt ----------
+
+    def start(self):
+        """Démarre tous les modules."""
         if self._is_running:
             return
-
         self._is_running = True
-        self._stop_event.clear()
+        self._arret = False
 
-        self._seed_initial_mock_documents()
         self.audit_logger.start()
         self.supervisor.start()
 
@@ -381,26 +342,25 @@ class DocuFlowOrchestrator:
         self.folder_watcher.start()
         self.dashboard_server.start()
 
-        logger.info("DocuFlow opérationnel sur http://%s:%d",
-                    self.config.DASHBOARD_HOST, self.config.DASHBOARD_PORT)
+        print("DocuFlow opérationnel sur http://" + str(self.config.DASHBOARD_HOST)
+              + ":" + str(self.config.DASHBOARD_PORT))
 
-    def stop(self) -> None:
-        """Arrêt ordonné de tous les modules."""
+    def stop(self):
+        """Arrête tous les modules, dans l'ordre."""
         if not self._is_running:
             return
-
         self._is_running = False
-        self._stop_event.set()
+        self._arret = True
 
+        # D'abord on arrête les sources de documents, puis les workers
         self.socket_server.stop()
         self.udp_server.stop()
         self.folder_watcher.stop()
         self.supervisor.stop()
 
-        if self._collector_thread and self._collector_thread.is_alive():
-            self._collector_thread.join(timeout=1.0)
-        if self._telemetry_thread and self._telemetry_thread.is_alive():
-            self._telemetry_thread.join(timeout=1.0)
+        # Attendre la fin des deux threads internes
+        self._collector_thread.join()
+        self._telemetry_thread.join()
 
         self.dashboard_server.stop()
         self.audit_logger.stop()
