@@ -1,117 +1,132 @@
-"""Index inversé et registre documentaire en mémoire partagée.
-
-Ce module illustre la synchronisation multi-thread via verrous (threading.RLock)
-et intègre un commutateur pédagogique pour provoquer délibérément
-une situation de compétition (Race Condition / Lost Updates) lors des démos.
-"""
-
-from collections import defaultdict
-import logging
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set
-
-from docuflow.models import ProcessingResult
-
-logger = logging.getLogger("DocuFlow.Index")
 
 
 class ThreadSafeDocumentIndex:
-    """Index documentaire en mémoire avec synchronisation commutable."""
+    """Index des documents en mémoire partagée, avec un verrou qu'on peut activer ou non."""
 
-    def __init__(self, use_lock: bool = True) -> None:
+    def __init__(self, use_lock=True):
+        # Verrou réentrant : une méthode qui a le verrou peut en appeler une autre qui le prend aussi
         self._lock = threading.RLock()
-        self.use_lock: bool = use_lock
+        self.use_lock = use_lock
 
-        self._documents: Dict[str, ProcessingResult] = {}
-        self._documents_order: List[str] = []
-        self._inverted_index: Dict[str, Set[str]] = defaultdict(set)
-        self._word_frequencies: Dict[str, int] = defaultdict(int)
+        self._documents = {}           # doc_id -> résultat
+        self._documents_order = []     # doc_id dans l'ordre d'arrivée
+        self._inverted_index = {}      # mot-clé -> ensemble de doc_id
+        self._word_frequencies = {}    # mot-clé -> nombre d'occurrences
 
-        self._atomic_total_processed: int = 0
-        self._vulnerable_counter: int = 0
-        self._race_condition_gap: int = 0
+        self._atomic_total_processed = 0   # compteur toujours protégé (référence)
+        self._vulnerable_counter = 0       # compteur qui peut perdre des mises à jour
+        self._race_condition_gap = 0       # écart entre les deux compteurs
 
-    def set_lock_enabled(self, enabled: bool) -> None:
-        """Active ou désactive dynamiquement le verrou (pour la démonstration)."""
+    def set_lock_enabled(self, enabled):
+        """Active ou désactive le verrou (pour la démonstration)."""
         with self._lock:
             self.use_lock = enabled
-            logger.info("État du verrou d'index modifié: use_lock = %s", enabled)
+            print("Verrou de l'index : use_lock =", enabled)
 
-    def add_result(self, result: ProcessingResult) -> None:
-        """Enregistre un résultat de traitement dans l'index."""
+    def add_result(self, result):
+        """Ajoute un résultat de traitement dans l'index."""
         with self._lock:
             self._atomic_total_processed += 1
 
         if self.use_lock:
             with self._lock:
-                self._unsafe_add_result(result)
+                self._ajouter(result)
         else:
-            self._unsafe_add_result(result)
+            self._ajouter(result)    # sans verrou : situation de compétition possible
 
-    def _unsafe_add_result(self, result: ProcessingResult) -> None:
-        """Mise à jour interne vulnérable aux accès concurrents simultanés."""
+    def _ajouter(self, result):
+        """Mise à jour de l'index (non protégée par elle-même)."""
         if result.doc_id not in self._documents:
             self._documents_order.append(result.doc_id)
         self._documents[result.doc_id] = result
 
-        current = self._vulnerable_counter
+        # Mise à jour non atomique (lecture, pause, écriture) : c'est la race condition
+        # vue en cours (diapo 87), rendue visible par la pause
+        courant = self._vulnerable_counter
         time.sleep(0.00005)
-        self._vulnerable_counter = current + 1
+        self._vulnerable_counter = courant + 1
 
-        for keyword in result.extracted_keywords:
-            self._inverted_index[keyword.lower()].add(result.doc_id)
-            current_freq = self._word_frequencies[keyword.lower()]
-            self._word_frequencies[keyword.lower()] = current_freq + 1
+        for mot in result.extracted_keywords:
+            mot = mot.lower()
+            if mot not in self._inverted_index:
+                self._inverted_index[mot] = set()
+            self._inverted_index[mot].add(result.doc_id)
+
+            if mot not in self._word_frequencies:
+                self._word_frequencies[mot] = 0
+            freq = self._word_frequencies[mot]
+            self._word_frequencies[mot] = freq + 1
 
         if result.client_name:
-            self._inverted_index[result.client_name.lower()].add(result.doc_id)
+            client = result.client_name.lower()
+            if client not in self._inverted_index:
+                self._inverted_index[client] = set()
+            self._inverted_index[client].add(result.doc_id)
 
-        self._race_condition_gap = max(0, self._atomic_total_processed - self._vulnerable_counter)
+        ecart = self._atomic_total_processed - self._vulnerable_counter
+        self._race_condition_gap = max(0, ecart)
 
-    def get_all_documents(self) -> List[ProcessingResult]:
-        """Retourne tous les documents triés du plus récent au plus ancien."""
+    def get_all_documents(self):
+        """Retourne tous les documents, du plus récent au plus ancien."""
         with self._lock:
-            return [self._documents[did] for did in reversed(self._documents_order) if did in self._documents]
+            liste = []
+            for doc_id in reversed(self._documents_order):
+                liste.append(self._documents[doc_id])
+            return liste
 
-    def search(self, keyword: str) -> List[ProcessingResult]:
-        """Recherche plein-texte thread-safe par mot-clé ou nom de client."""
-        clean_keyword = keyword.lower().strip()
+    def search(self, keyword):
+        """Recherche par mot-clé, nom de client ou nom de fichier."""
+        mot = keyword.lower().strip()
         with self._lock:
-            if not clean_keyword:
-                return self.get_all_documents()
+            if mot == "":
+                return self.get_all_documents()   # le verrou réentrant (RLock) permet cet appel
 
-            matching_ids = set()
-            for kw, doc_ids in self._inverted_index.items():
-                if clean_keyword in kw:
-                    matching_ids.update(doc_ids)
+            ids = set()
+            for cle, doc_ids in self._inverted_index.items():
+                if mot in cle:
+                    ids.update(doc_ids)
 
-            # Recherche également dans le nom du fichier
-            for did, doc in self._documents.items():
-                if clean_keyword in doc.filename.lower() or (doc.client_name and clean_keyword in doc.client_name.lower()):
-                    matching_ids.add(did)
+            for doc_id, doc in self._documents.items():
+                if mot in doc.filename.lower():
+                    ids.add(doc_id)
+                elif doc.client_name and mot in doc.client_name.lower():
+                    ids.add(doc_id)
 
-            return [self._documents[did] for did in reversed(self._documents_order) if did in matching_ids]
+            liste = []
+            for doc_id in reversed(self._documents_order):
+                if doc_id in ids:
+                    liste.append(self._documents[doc_id])
+            return liste
 
-    def get_document(self, doc_id: str) -> Optional[ProcessingResult]:
-        """Récupère un document par son identifiant unique."""
+    def get_document(self, doc_id):
+        """Retourne un document à partir de son identifiant (ou None)."""
         with self._lock:
             return self._documents.get(doc_id)
 
-    def get_stats(self) -> Dict[str, Any]:
-        """Retourne un instantané statistique de l'index."""
+    def get_stats(self):
+        """Retourne les statistiques de l'index."""
         with self._lock:
-            total_words = sum(self._word_frequencies.values())
-            avg_conf = (
-                sum(doc.ocr_confidence for doc in self._documents.values()) / len(self._documents)
-                if self._documents else 0.0
-            )
+            total_words = 0
+            for freq in self._word_frequencies.values():
+                total_words += freq
 
-            top_words = sorted(
-                self._word_frequencies.items(),
-                key=lambda item: item[1],
-                reverse=True
-            )[:10]
+            somme_conf = 0.0
+            for doc in self._documents.values():
+                somme_conf += doc.ocr_confidence
+            moyenne = 0.0
+            if len(self._documents) > 0:
+                moyenne = somme_conf / len(self._documents)
+
+            # Les 10 mots les plus fréquents : on trie des couples (fréquence, mot)
+            couples = []
+            for mot, freq in self._word_frequencies.items():
+                couples.append((freq, mot))
+            couples.sort(reverse=True)
+            top_words = {}
+            for freq, mot in couples[:10]:
+                top_words[mot] = freq
 
             return {
                 "total_documents_registered": len(self._documents),
@@ -121,12 +136,12 @@ class ThreadSafeDocumentIndex:
                 "lock_enabled": self.use_lock,
                 "distinct_keywords": len(self._inverted_index),
                 "total_words_indexed": total_words,
-                "average_ocr_confidence": round(avg_conf, 3),
-                "top_keywords": dict(top_words),
+                "average_ocr_confidence": round(moyenne, 3),
+                "top_keywords": top_words,
             }
 
-    def clear(self) -> None:
-        """Réinitialise complètement l'index."""
+    def clear(self):
+        """Vide complètement l'index."""
         with self._lock:
             self._documents.clear()
             self._documents_order.clear()
