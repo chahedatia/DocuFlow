@@ -12,6 +12,8 @@
 let eventSource = null;
 // Dernière liste de documents reçue du serveur (sert aussi de base au filtrage)
 let currentDocuments = [];
+// Requête de recherche active (conservée pour réappliquer le filtre après chaque MAJ SSE)
+let currentSearchQuery = "";
 // Onglet actuellement affiché dans la sidebar
 let activeTab = "documents";
 // Mode d'affichage des documents : "grid" (grille) ou "list" (liste)
@@ -106,14 +108,17 @@ function handleIncomingEvent(evt) {
   // Tous les événements sont tracés dans le journal
   appendLogStream(evt.type, evt.data, evt.timestamp);
 
-  if (evt.type === "METRICS_TICK" || evt.type === "STATUS_UPDATE") {
+  if (evt.type === "METRICS_TICK" || evt.type === "STATUS_UPDATE" || evt.type === "METRICS_UPDATE") {
     // Mise à jour périodique : métriques, workers et documents
     updateTelemetryBar(evt.data.metrics);
     updateDashboardKPIs(evt.data.metrics);
+    if (evt.data.index_stats) {
+      updateLockUI(evt.data.index_stats.lock_enabled, evt.data.index_stats.race_condition_gap);
+    }
     if (evt.data.workers) updateWorkersTable(evt.data.workers);
     if (evt.data.documents) {
       currentDocuments = evt.data.documents;
-      renderDocumentsGrid(currentDocuments);
+      renderDocumentsFiltered();
     }
   } else if (evt.type === "DOC_INDEXED" || evt.type === "DOC_INGESTED") {
     // Un document a changé d'état : on recharge l'état complet
@@ -167,7 +172,7 @@ async function fetchStatus() {
     if (data.workers) updateWorkersTable(data.workers);
     if (data.documents) {
       currentDocuments = data.documents;
-      renderDocumentsGrid(currentDocuments);
+      renderDocumentsFiltered();
     }
     // Pourcentages de documents reçus par canal (TCP / Dossier / UDP)
     if (data.channels) {
@@ -387,27 +392,30 @@ function renderDocumentsGrid(docs) {
 }
 
 /**
- * Filtrage dynamique lors de la saisie dans la barre de recherche.
- * La recherche porte sur le nom de fichier, le client, les mots-clés
- * et le canal (insensible à la casse).
+ * Affiche les documents en respectant le filtre de recherche actif.
+ * Appelée après chaque mise à jour SSE pour ne pas écraser le filtre.
  */
-function handleSearchInput(e) {
-  const q = e.target.value.toLowerCase().trim();
-  // Recherche vide : on réaffiche tous les documents
-  if (!q) {
+function renderDocumentsFiltered() {
+  if (!currentSearchQuery) {
     renderDocumentsGrid(currentDocuments);
     return;
   }
-
   const filtered = currentDocuments.filter((d) => {
     const fn = (d.filename || "").toLowerCase();
     const cl = (d.client_name || "").toLowerCase();
-    const kw = (d.extracted_keywords || []).join(" ").toLowerCase();
-    const ch = (d.channel || "").toLowerCase();
-    return fn.includes(q) || cl.includes(q) || kw.includes(q) || ch.includes(q);
+    return fn.includes(currentSearchQuery) || cl.includes(currentSearchQuery);
   });
-
   renderDocumentsGrid(filtered);
+}
+
+/**
+ * Filtrage dynamique lors de la saisie dans la barre de recherche.
+ * La recherche porte sur le nom de fichier et le client uniquement.
+ * Les mots-clés OCR sont exclus pour éviter les faux positifs.
+ */
+function handleSearchInput(e) {
+  currentSearchQuery = e.target.value.toLowerCase().trim();
+  renderDocumentsFiltered();
 }
 
 /**
@@ -474,7 +482,10 @@ function updateLockUI(isLocked, gap = 0) {
   const text = document.getElementById("labLockText");
   const gapElem = document.getElementById("labRaceGapVal");
 
-  if (gapElem) gapElem.innerText = gap;
+  if (gapElem) {
+    gapElem.innerText = gap;
+    gapElem.style.color = gap > 0 ? "#dc2626" : (isLocked ? "#16a34a" : "inherit");
+  }
 
   if (isLocked) {
     btn.classList.remove("unlocked");
@@ -484,6 +495,37 @@ function updateLockUI(isLocked, gap = 0) {
     btn.classList.add("unlocked");
     icon.innerText = "🔓";
     text.innerText = "Verrou : DÉSACTIVÉ (Race Condition)";
+  }
+}
+
+/**
+ * Lance le test direct d'écritures concurrentes dans l'index.
+ * Déclenche 10 threads simultanés qui écrivent 50 documents dans l'index en même temps.
+ * Permet d'observer immédiatement les Lost Updates (mises à jour perdues) si le verrou est désactivé.
+ */
+async function runRaceConditionTest(count = 50) {
+  const btn = document.getElementById("btnRunRaceTest");
+  const origText = btn ? btn.innerText : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.innerText = "⏳ Écritures en cours...";
+  }
+  try {
+    const res = await fetch("/api/race-condition/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ count: count }),
+    });
+    const data = await res.json();
+    updateLockUI(data.lock_enabled, data.race_condition_gap);
+    fetchStatus();
+  } catch (e) {
+    alert("Erreur test race condition: " + e);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerText = origText;
+    }
   }
 }
 
@@ -1146,7 +1188,7 @@ async function launchStagedOCR() {
     }
     updateStagingUI(0, null, 0);
 
-    // Résultat dans le Laboratoire Scène 3
+    // Résultat dans le Laboratoire Scène 2
     const labBox = document.getElementById("labBatchBox");
     const labResult = document.getElementById("labBatchResult");
     if (labBox && labResult) {

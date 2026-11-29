@@ -54,7 +54,7 @@ def main():
     print(f"  Temps d'analyse  : {found_doc.get('execution_time_ms')} ms")
     print(f"  Précision OCR    : {status_icon} {conf}% de confiance")
     print(f"  Mots-clés indexés: {', '.join(found_doc.get('extracted_keywords', []))}")
-    print(f"  Empreinte SHA-256: {found_doc.get('checksum_sha256')}")
+    print(f"  Empreinte SHA-256: {str(found_doc.get('checksum_sha256', ''))[:16]}…")
     print("-" * 55)
     print("  📝 TEXTE COMPLET EXTRAIT :")
     print("-" * 55)

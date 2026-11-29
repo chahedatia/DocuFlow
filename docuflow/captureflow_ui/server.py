@@ -95,6 +95,19 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             self.orchestrator.event_bus.publish_from_thread("LOCK_TOGGLED", {"lock_enabled": new_state})
             self._send_json({"lock_enabled": new_state, "message": f"Verrou {'activé' if new_state else 'désactivé'}"})
 
+        elif path == "/api/race-condition/test":
+            # Test direct de concurrence : N threads écrivent en même temps dans l'index
+            count = int(body.get("count", 50))
+            stats = self.orchestrator.simulate_concurrent_index_writes(count=count)
+            self._send_json({
+                "status": "COMPLETED",
+                "count": count,
+                "lock_enabled": stats["lock_enabled"],
+                "race_condition_gap": stats["race_condition_gap"],
+                "vulnerable_counter": stats["vulnerable_counter"],
+                "atomic_counter": stats["atomic_reference_counter"],
+            })
+
         elif path == "/api/worker/kill":
             # Crash test : tue volontairement un worker pour tester la relance
             worker_id = int(body.get("worker_id", 0))

@@ -79,7 +79,7 @@ def main() -> None:
     cpu_count = os.cpu_count() or 4
     num_workers = min(cpu_count, 4)
     num_docs = 16
-    iterations = 180_000
+    iterations = 500_000
 
     print("\n" + "=" * 70)
     print("  🔬 DOCUFLOW : BENCHMARK COMPARATIF DE CONCURRENCE & GIL PYTHON")

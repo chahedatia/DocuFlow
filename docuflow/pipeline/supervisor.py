@@ -6,23 +6,25 @@ from docuflow.models import WorkerHealth, WorkerState
 from docuflow.pipeline.worker import DocumentWorker
 
 
-class ProcessSupervisor:
-    """Superviseur : un pool de processus workers, chacun avec sa propre file (Queue)."""
+class ProcessSupervisor(threading.Thread):
+    """Thread superviseur : lance les processus workers et relance ceux qui meurent."""
 
     def __init__(self, config, on_event_callback=None):
+        threading.Thread.__init__(self)
+        self.name = "SupervisorThread"
+        self.daemon = True               # thread démon
+        self._arret = False              # variable d'arrêt
+
         self.config = config
         # Fonction appelée à chaque événement (démarrage, crash, résurrection)
         self.on_event_callback = on_event_callback
 
-        # Dictionnaire d'état des workers, partagé entre threads -> protégé par un Lock
-        self.status_dict = {}
-        self._verrou_status = threading.Lock()
-
-        # Une file d'entrée par worker : {worker_id: Queue}
-        self.worker_queues = {}
-        # Distribution tournante (round-robin), protégée par un Lock
-        self._rr_index = 0
-        self._verrou_dispatch = threading.Lock()
+        # Un seul verrou pour protéger status_dict et l'index du round-robin
+        self._verrou = threading.Lock()
+        self.status_dict = {}      # état de chaque worker
+        self.worker_queues = {}    # une file d'entrée par worker : {worker_id: Queue}
+        self.workers = {}          # les processus : {worker_id: DocumentWorker}
+        self._rr_index = 0         # prochain worker à servir (round-robin)
 
         # Files partagées : résultats et télémétrie
         self.result_queue = mp.Queue()
@@ -30,34 +32,6 @@ class ProcessSupervisor:
 
         # Signal d'arrêt pour les processus workers
         self.stop_event = mp.Event()
-
-        # Processus workers : {worker_id: DocumentWorker}
-        self.workers = {}
-
-        # Thread de supervision
-        self._monitor_thread = None
-        self._arret = False
-
-    def start(self):
-        """Démarre les workers et le thread de supervision."""
-        if self._arret is False and self._monitor_thread is not None:
-            return   # déjà démarré
-
-        self._arret = False
-        self.stop_event.clear()
-        print("Démarrage du superviseur avec", self.config.NUM_WORKERS, "workers")
-
-        # Créer et lancer les N processus workers
-        for worker_id in range(self.config.NUM_WORKERS):
-            self._spawn_worker(worker_id)
-
-        # Thread de surveillance (démon)
-        self._monitor_thread = threading.Thread(
-            target=self._supervision_loop,
-            name="SupervisorMonitorThread",
-            daemon=True,
-        )
-        self._monitor_thread.start()
 
     def _spawn_worker(self, worker_id, restarts=0):
         """Crée une file neuve, puis crée et lance un worker."""
@@ -76,7 +50,7 @@ class ProcessSupervisor:
         self.workers[worker_id] = worker
 
         # On garde le nombre de tâches terminées de l'ancien worker (s'il existe)
-        with self._verrou_status:
+        with self._verrou:
             anciennes_taches = self.status_dict.get(worker_id, {}).get("tasks_completed", 0)
             self.status_dict[worker_id] = {
                 "worker_id": worker_id,
@@ -101,7 +75,7 @@ class ProcessSupervisor:
     def _drain_telemetry(self):
         """Lit tous les messages de télémétrie envoyés par les workers."""
         # Le verrou garantit qu'un seul thread lit la file à la fois
-        with self._verrou_status:
+        with self._verrou:
             while not self.telemetry_queue.empty():
                 msg = self.telemetry_queue.get()
                 wid = msg.get("worker_id")
@@ -114,8 +88,12 @@ class ProcessSupervisor:
                     info["current_doc_id"] = msg.get("current_doc_id")
                     info["last_heartbeat"] = msg.get("timestamp", time.time())
 
-    def _supervision_loop(self):
-        """Surveille les workers et relance ceux qui sont morts."""
+    def run(self):
+        """Lance les processus workers, puis surveille et relance ceux qui meurent."""
+        print("Démarrage du superviseur avec", self.config.NUM_WORKERS, "workers")
+        for worker_id in range(self.config.NUM_WORKERS):
+            self._spawn_worker(worker_id)
+
         while not self._arret:
             try:
                 # 1. Mettre à jour l'état à partir de la télémétrie
@@ -130,7 +108,7 @@ class ProcessSupervisor:
                         print("ALERTE : worker", worker_id, "(PID", worker.pid, ") arrêté, exitcode =", code)
 
                         # Marquer le worker comme planté
-                        with self._verrou_status:
+                        with self._verrou:
                             info = self.status_dict[worker_id]
                             restarts = info["restarts_count"] + 1
                             info["state"] = WorkerState.CRASHED.value
@@ -163,7 +141,7 @@ class ProcessSupervisor:
 
     def submit_document(self, document):
         """Envoie un document au worker suivant (round-robin)."""
-        with self._verrou_dispatch:
+        with self._verrou:
             cible = self._rr_index % self.config.NUM_WORKERS
             self._rr_index += 1
             self.worker_queues[cible].put(document)
@@ -172,7 +150,7 @@ class ProcessSupervisor:
         """Retourne la liste WorkerHealth de tous les workers (pour le dashboard)."""
         self._drain_telemetry()
         resultat = []
-        with self._verrou_status:
+        with self._verrou:
             for worker_id in range(self.config.NUM_WORKERS):
                 info = self.status_dict.get(worker_id)
                 if info is None:
@@ -199,13 +177,13 @@ class ProcessSupervisor:
 
     def stop(self):
         """Arrêt ordonné du superviseur et des workers."""
-        if self._arret or self._monitor_thread is None:
+        if not self.is_alive():
             return
         print("Arrêt du superviseur...")
 
         # 1. Arrêter la supervision (pour ne plus relancer de workers)
         self._arret = True
-        self._monitor_thread.join()
+        self.join()
 
         # 2. Prévenir les workers : signal d'arrêt + None dans chaque file
         self.stop_event.set()
@@ -220,5 +198,4 @@ class ProcessSupervisor:
                 worker.terminate()
             worker.join()
 
-        self._monitor_thread = None
         print("Superviseur arrêté")

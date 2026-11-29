@@ -89,22 +89,25 @@
 
 ---
 
-### Slide 6 : Démonstration Interactive en 4 Scènes (Critère A - Originalité)
+### Slide 6 : Démonstration Interactive en 5 Scènes (Critère A - Originalité)
 - **Titre :** Démonstration en Direct
 - **Plan d'action sur l'écran :**
-  1. **Scène 1 : Déluge Asynchrone** : Injection de 100 documents via `async_client.py` ➔ Débit instantané à l'écran.
-  2. **Scène 2 : La Race Condition Révélée** : Désactivation du verrou d'index via le bouton du dashboard ➔ Mise en évidence de l'écart de comptage (*Lost Updates* en rouge). Réactivation ➔ Écart nul.
-  3. **Scène 3 : Panne et Résurrection** : Clic sur le bouton de crash du Worker #0 ➔ Alerte immédiate, arrêt, résurrection automatique avec nouveau PID et continuité du flux sans perte.
-  4. **Scène 4 : Surveillance de Dossier** : Dépôt d'un fichier texte dans `incoming/` ➔ Ingestion, archivage dans `processed/` et recherche plein-texte immédiate dans le dashboard.
+  1. **Scène 1 : Parallélisme Réel (OCR Batch)** : Importation groupée de 7 documents locaux dans la zone de staging ➔ Déclenchement simultané de l'OCR ➔ Tous les workers passent en `BUSY` en même temps (division du temps de calcul par le nombre de cœurs).
+  2. **Scène 2 : Canaux Réseau Hétérogènes** : Exécution de `test_channels.py` ➔ Arrivée simultanée d'un ticket UDP (sans état, badge orange), d'une facture TCP (Veilleur/Exécutants multithread avec ACK, badge violet), et d'un contrat par `FolderWatcher` (détection disque et archivage, badge bleu).
+  3. **Scène 3 : Résilience & Superviseur Self-Healing** : Crash provoqué du Worker #0 (`SIGKILL`) ➔ Détection par le superviseur, libération des ressources (`join()`), réallocation d'une file saine et résurrection avec nouveau PID et compteur `Restarts: 1`.
+  4. **Scène 4 : La Race Condition Révélée** : Désactivation du verrou (`threading.RLock`) ➔ Injection de 50 écritures concurrentes dans l'index ➔ Affichage en direct des ~45 *Lost Updates* (mises à jour perdues en rouge). Réactivation du verrou ➔ 0 perte (vert).
+  5. **Scène 5 : Déluge Asynchrone** : Injection de charge haute cadence via `async_client.py` (`asyncio`) ➔ Démonstration du multiplexage I/O sur un seul thread OS sans saturation mémoire.
 
 ---
 
 ### Slide 7 : Limites, Perspectives & Conclusion
 - **Titre :** Bilan, Limites et Évolutions Futures
 - **Points clés :**
+  - **Points forts de l'implémentation :**
+    - Couverture complète des 3 piliers de concurrence (Multiprocessing, Multithreading, Asyncio).
+    - Moteur OCR hybride : support de Tesseract OCR réel (`pytesseract` / Pillow) avec détection automatique du binaire système et fallback d'analyse (hachage SHA-256 et NLP).
   - **Limites actuelles :**
     - Traitement sur machine unique (mémoire partagée et IPC local).
-    - Moteur OCR simulé (calcul matriciel) plutôt qu'un modèle neuronal lourd (Tesseract ou TrOCR).
   - **Perspectives :**
     - Passage à un calcul distribué multi-nœuds avec **Ray** ou **Celery / Redis**.
     - Intégration d'un LLM local (via llama.cpp ou vLLM) en worker dédié pour l'extraction automatique de métadonnées complexes.

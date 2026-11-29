@@ -19,8 +19,8 @@ class ThreadedSocketServer(threading.Thread):
     def run(self):
         # Étapes 1 à 3 : créer la socket, la lier, la mettre en écoute (diapos 190-192)
         self.serveur = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.serveur.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.serveur.bind((self.config.SOCKET_HOST, self.config.SOCKET_PORT))
+        self.serveur.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) #réutiliser immédiatement une adresse IP et un port TCP qui viennent d'être fermés, même si le système d'exploitation les garde encore en état TIME_WAIT.
+        self.serveur.bind((self.config.SOCKET_HOST, self.config.SOCKET_PORT)) #associe le socket du serveur à l'adresse IP (SOCKET_HOST) et au port (SOCKET_PORT) définis dans la configuration
         self.serveur.listen(self.config.SOCKET_BACKLOG)
         print("Serveur TCP à l'écoute sur", self.config.SOCKET_HOST, self.config.SOCKET_PORT)
 
@@ -31,7 +31,7 @@ class ThreadedSocketServer(threading.Thread):
             except OSError:
                 break   # la socket a été fermée par stop()
 
-            # Un thread exécutant par client (diapo 211)
+            
             th = threading.Thread(target=self.traiter_client,
                                   args=(client, infosClient),
                                   daemon=True)
@@ -46,7 +46,7 @@ class ThreadedSocketServer(threading.Thread):
 
         try:
             while not self._arret:
-                # Réception du message (diapo 199)
+                
                 donnees = client.recv(4096)
                 if donnees == b"":
                     break   # le client a fermé la connexion

@@ -49,13 +49,14 @@ class FolderWatcher(threading.Thread):
                 source_path=str(destination.resolve()),
                 content=contenu,
                 doc_type="scan_dossier",
+                channel="Dossier",
                 pages=pages,
                 should_crash=crash,
                 status=DocumentStatus.INGESTED,
             )
 
             # Envoyer au pipeline puis archiver le fichier
-            self.on_document_received(doc)
+            self.on_document_received(doc, source="Dossier")
             shutil.move(str(chemin), str(destination))
             print("Fichier ingéré :", chemin.name)
 

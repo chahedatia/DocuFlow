@@ -287,7 +287,7 @@
                             <button class="btn btn-lock" id="btnLabLock" onclick="toggleLock()">
                                 <span id="labLockIcon">🔒</span> <span id="labLockText">Verrou : ACTIF</span>
                             </button>
-                            <button class="btn btn-outline" onclick="injectBatch(50, false)">Injecter 50 écritures concurrentes</button>
+                            <button class="btn btn-outline" id="btnRunRaceTest" onclick="runRaceConditionTest(50)">Injecter 50 écritures concurrentes</button>
                         </div>
                         <div class="lab-metric-box" id="labRaceBox">
                             <span>Écart mesuré (mises à jour perdues) :</span>
@@ -295,24 +295,9 @@
                         </div>
                     </div>
 
-                    <div class="lab-card">
-                        <div class="lab-card-header">
-                            <span class="lab-tag">Scène 2 : Résilience Superviseur</span>
-                            <h3>Reprise Immédiate sur Panne</h3>
-                        </div>
-                        <p class="lab-desc">
-                            Simule une mort brutale (SIGKILL) sur un processus worker. Le superviseur détecte
-                            le code de retour anormal, réalloue une file IPC saine et redémarre le worker en &lt; 0.5s.
-                        </p>
-                        <div class="lab-action-box">
-                            <button class="btn btn-danger" onclick="killWorker(0)">💥 Tuer Worker #0 (SIGKILL)</button>
-                            <button class="btn btn-outline" onclick="injectBatch(20, true)">Injecter lot avec document poison</button>
-                        </div>
-                    </div>
-
                     <div class="lab-card" style="border-top: 3px solid #7c3aed;">
                         <div class="lab-card-header">
-                            <span class="lab-tag" style="background:#ede9fe; color:#7c3aed;">Scène 3 : Parallelisme Batch OCR</span>
+                            <span class="lab-tag" style="background:#ede9fe; color:#7c3aed;">Scène 2 : Parallélisme Batch OCR</span>
                             <h3>Multiprocessing sans GIL</h3>
                         </div>
                         <p class="lab-desc">
@@ -505,6 +490,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=2"></script>
+    <script src="app.js?v=4"></script>
 </body>
 </html>

@@ -1,99 +1,65 @@
-"""Journalisation d'audit asynchrone sur thread dédié (Pattern Producteur-Consommateur).
+"""Journalisation d'audit thread-safe avec verrou (threading.Lock).
 
-Isole les écritures disque bloquantes (I/O) du flux de traitement principal.
-Les threads de traitement déposent les événements dans une file thread-safe (queue.Queue),
-et un thread dédié d'écriture les enregistre de façon ordonnée sans risque de corruption.
+Chaque événement est écrit immédiatement sur disque au format JSON Lines.
+Le verrou garantit qu'un seul thread écrit à la fois, évitant toute corruption
+du fichier en contexte multi-threadé.
 """
 
-from datetime import datetime
 import json
 import logging
-from pathlib import Path
-import queue
 import threading
-from typing import Any, Dict, Optional
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict
 
+# Récupération d'un logger nommé pour tracer l'état de la journalisation
 logger = logging.getLogger("DocuFlow.AuditLogger")
 
 
 class AsyncAuditLogger:
-    """Consommateur d'audit écrivant de manière séquentielle sur disque."""
+  """Journalisation d'audit thread-safe : écrit chaque événement dans un fichier JSON Lines."""
 
-    def __init__(self, log_file_path: Path) -> None:
-        self.log_file_path = log_file_path
-        self._queue: queue.Queue = queue.Queue(maxsize=10_000)
-        self._stop_event = threading.Event()
-        self._worker_thread: Optional[threading.Thread] = None
-        self._file_handle = None
+  def __init__(self, log_file_path: Path) -> None:
+    # Chemin complet du fichier de logs (ex: Path("logs/audit.jsonl"))
+    self.log_file_path = log_file_path
+    # Verrou (exclusion mutuelle) : un seul thread peut entrer dans la section critique à la fois
+    self._verrou = threading.Lock()
+    # Descripteur/flux du fichier ouvert (initialisé dans start() et fermé dans stop())
+    self._file_handle = None
 
-    def start(self) -> None:
-        """Démarre le thread d'écriture d'audit."""
-        if self._worker_thread and self._worker_thread.is_alive():
-            return
+  def start(self) -> None:
+    """Ouvre le fichier journal en mode append."""
+    # Crée le dossier parent s'il n'existe pas encore (sans lever d'erreur s'il existe déjà)
+    self.log_file_path.parent.mkdir(parents=True, exist_ok=True)
+    # Ouvre le fichier en mode ajout ("a") en UTF-8 pour conserver les logs existants
+    self._file_handle = open(self.log_file_path, "a", encoding="utf-8")
+    logger.info("Journal d'audit ouvert : %s", self.log_file_path)
 
-        self.log_file_path.parent.mkdir(parents=True, exist_ok=True)
-        # Ouverture en mode append avec encodage UTF-8
-        self._file_handle = open(self.log_file_path, "a", encoding="utf-8")
-        self._stop_event.clear()
+  def log_event(self, event_type: str, details: Dict[str, Any]) -> None:
+    """Écrit un événement JSON sur une ligne du fichier (thread-safe)."""
+    # Préparation de l'événement (peut être faite en parallèle par chaque thread avant le verrou)
+    entry = {
+        "timestamp": datetime.now().isoformat(),
+        "event": event_type,
+        "details": details,
+    }
+    # Sérialisation en une ligne JSON (format JSON Lines) avec retour à la ligne
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
 
-        self._worker_thread = threading.Thread(
-            target=self._writer_loop,
-            name="AuditDiskWriterThread",
-            daemon=True,
-        )
-        self._worker_thread.start()
-        logger.info("Thread d'audit disque démarré (%s)", self.log_file_path)
+    # --- Section critique : accès exclusif au fichier partagé ---
+    with self._verrou:
+      # Vérifie que le fichier est bien ouvert avant d'écrire
+      if self._file_handle and not self._file_handle.closed:
+        self._file_handle.write(line)
+        # Force l'écriture immédiate du tampon vers le disque
+        self._file_handle.flush()
 
-    def log_event(self, event_type: str, details: Dict[str, Any]) -> None:
-        """Dépose un événement dans la file d'audit de façon non bloquante."""
-        entry = {
-            "timestamp": datetime.now().isoformat(),
-            "event": event_type,
-            "details": details,
-        }
-        try:
-            self._queue.put_nowait(entry)
-        except queue.Full:
-            logger.warning("File d'audit saturée, événement abandonné: %s", event_type)
-
-    def _writer_loop(self) -> None:
-        """Boucle de consommation et d'écriture des entrées d'audit."""
-        while not self._stop_event.is_set() or not self._queue.empty():
-            try:
-                entry = self._queue.get(timeout=0.2)
-                if entry is None:
-                    # Sentinelle d'arrêt
-                    self._queue.task_done()
-                    break
-
-                line = json.dumps(entry, ensure_ascii=False) + "\n"
-                if self._file_handle:
-                    self._file_handle.write(line)
-                    self._file_handle.flush()
-                self._queue.task_done()
-
-            except queue.Empty:
-                continue
-            except Exception as exc:
-                logger.error("Erreur d'écriture d'audit: %s", exc)
-
-    def stop(self) -> None:
-        """Arrêt ordonné : vide la file avant de clore le descripteur de fichier."""
-        if not self._worker_thread or not self._worker_thread.is_alive():
-            return
-
-        logger.info("Fermeture du thread d'audit disque...")
-        self._stop_event.set()
-        # Envoi de la sentinelle pour débloquer le get()
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
-
-        self._worker_thread.join(timeout=2.0)
-
-        if self._file_handle and not self._file_handle.closed:
-            self._file_handle.flush()
-            self._file_handle.close()
-
-        logger.info("Journal d'audit fermé proprement.")
+  def stop(self) -> None:
+    """Ferme proprement le fichier journal."""
+    # Protège la fermeture pour qu'elle ne se fasse pas pendant qu'un thread écrit
+    with self._verrou:
+      if self._file_handle and not self._file_handle.closed:
+        # Vide les dernières données en attente avant de fermer
+        self._file_handle.flush()
+        self._file_handle.close()
+    logger.info("Journal d'audit fermé.")

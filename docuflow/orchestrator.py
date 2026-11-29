@@ -7,7 +7,7 @@ from docuflow.captureflow_ui.server import DashboardServer
 from docuflow.ingestion.folder_watcher import FolderWatcher
 from docuflow.ingestion.tcp_server import ThreadedSocketServer
 from docuflow.ingestion.udp_server import ThreadedUDPServer
-from docuflow.models import Document, DocumentStatus, SystemMetrics, WorkerState
+from docuflow.models import Document, DocumentStatus, ProcessingResult, SystemMetrics, WorkerState
 from docuflow.notifications.event_bus import AsyncEventBus
 from docuflow.pipeline.supervisor import ProcessSupervisor
 from docuflow.storage.audit_logger import AsyncAuditLogger
@@ -163,6 +163,15 @@ class DocuFlowOrchestrator:
                 if result is None:
                     continue
 
+                # Vérification doublon par SHA-256 réel (dans le processus principal)
+                if result.checksum_sha256:
+                    original_id = self.index.is_duplicate(result.checksum_sha256)
+                    if original_id is not None:
+                        result.status = DocumentStatus.DUPLICATE
+                        result.extracted_keywords = ["SHA-256 identique", f"Doublon de {original_id[:8]}"]
+                    else:
+                        self.index.register_checksum(result.checksum_sha256, result.doc_id)
+
                 self.index.add_result(result)
 
                 with self._metrics_lock:
@@ -310,6 +319,38 @@ class DocuFlowOrchestrator:
                 status=DocumentStatus.INGESTED,
             )
             self.ingest_document(doc, source=channel)
+
+    def simulate_concurrent_index_writes(self, count=50, num_threads=10):
+        """Simule des écritures simultanées par N threads dans l'index pour démontrer les Race Conditions."""
+        updates_per_thread = max(1, count // num_threads)
+        barrier = threading.Barrier(num_threads)
+
+        def writer_task(tid):
+            barrier.wait()
+            for i in range(updates_per_thread):
+                res = ProcessingResult(
+                    doc_id=f"race_doc_t{tid}_{i}_{int(time.time()*1000)}",
+                    filename=f"concurrent_file_{tid}_{i}.txt",
+                    worker_id=tid % self.config.NUM_WORKERS,
+                    worker_pid=1000 + tid,
+                    status=DocumentStatus.INDEXED,
+                    execution_time_ms=0.5,
+                    extracted_keywords=["concurrence", "race_condition"],
+                    word_count=50,
+                    checksum_sha256="abc123hash",
+                    ocr_confidence=0.99,
+                )
+                self.index.add_result(res)
+
+        threads = [threading.Thread(target=writer_task, args=(tid,), daemon=True) for tid in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        stats = self.index.get_stats()
+        self._publier("METRICS_UPDATE", self.get_full_status())
+        return stats
 
     # ---------- Démarrage / arrêt ----------
 

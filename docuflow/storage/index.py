@@ -1,5 +1,6 @@
 import threading
 import time
+import unicodedata
 
 
 class ThreadSafeDocumentIndex:
@@ -14,6 +15,7 @@ class ThreadSafeDocumentIndex:
         self._documents_order = []     # doc_id dans l'ordre d'arrivée
         self._inverted_index = {}      # mot-clé -> ensemble de doc_id
         self._word_frequencies = {}    # mot-clé -> nombre d'occurrences
+        self._seen_checksums = {}      # checksum_sha256 -> doc_id original (déduplication réelle)
 
         self._atomic_total_processed = 0   # compteur toujours protégé (référence)
         self._vulnerable_counter = 0       # compteur qui peut perdre des mises à jour
@@ -23,7 +25,20 @@ class ThreadSafeDocumentIndex:
         """Active ou désactive le verrou (pour la démonstration)."""
         with self._lock:
             self.use_lock = enabled
+            self._vulnerable_counter = 0
+            self._atomic_total_processed = 0
+            self._race_condition_gap = 0
             print("Verrou de l'index : use_lock =", enabled)
+
+    def is_duplicate(self, checksum: str) -> str | None:
+        """Retourne le doc_id original si le checksum est déjà connu, sinon None."""
+        with self._lock:
+            return self._seen_checksums.get(checksum)
+
+    def register_checksum(self, checksum: str, doc_id: str):
+        """Enregistre un checksum après indexation réussie."""
+        with self._lock:
+            self._seen_checksums[checksum] = doc_id
 
     def add_result(self, result):
         """Ajoute un résultat de traitement dans l'index."""
@@ -43,7 +58,7 @@ class ThreadSafeDocumentIndex:
         self._documents[result.doc_id] = result
 
         # Mise à jour non atomique (lecture, pause, écriture) : c'est la race condition
-        # vue en cours (diapo 87), rendue visible par la pause
+ 
         courant = self._vulnerable_counter
         time.sleep(0.00005)
         self._vulnerable_counter = courant + 1
@@ -78,26 +93,31 @@ class ThreadSafeDocumentIndex:
 
     def search(self, keyword):
         """Recherche par mot-clé, nom de client ou nom de fichier."""
-        mot = keyword.lower().strip()
+        mot = keyword.strip()
         with self._lock:
-            if mot == "":
+            if not mot:
                 return self.get_all_documents()   # le verrou réentrant (RLock) permet cet appel
 
-            ids = set()
-            for cle, doc_ids in self._inverted_index.items():
-                if mot in cle:
-                    ids.update(doc_ids)
+            def _clean(s):
+                if not s:
+                    return ""
+                norm = unicodedata.normalize("NFD", str(s))
+                return "".join(c for c in norm if unicodedata.category(c) != "Mn").lower()
 
-            for doc_id, doc in self._documents.items():
-                if mot in doc.filename.lower():
-                    ids.add(doc_id)
-                elif doc.client_name and mot in doc.client_name.lower():
-                    ids.add(doc_id)
+            tokens = [_clean(t) for t in mot.replace("-", " ").replace("_", " ").split() if t]
+            if not tokens:
+                return self.get_all_documents()
 
             liste = []
             for doc_id in reversed(self._documents_order):
-                if doc_id in ids:
-                    liste.append(self._documents[doc_id])
+                doc = self._documents.get(doc_id)
+                if not doc:
+                    continue
+                searchable = _clean(
+                    f"{doc.filename} {doc.client_name or ''} {doc.doc_type or ''} {doc.channel or ''}"
+                )
+                if all(tok in searchable for tok in tokens):
+                    liste.append(doc)
             return liste
 
     def get_document(self, doc_id):
@@ -147,6 +167,7 @@ class ThreadSafeDocumentIndex:
             self._documents_order.clear()
             self._inverted_index.clear()
             self._word_frequencies.clear()
+            self._seen_checksums.clear()
             self._atomic_total_processed = 0
             self._vulnerable_counter = 0
             self._race_condition_gap = 0
