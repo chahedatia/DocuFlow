@@ -144,41 +144,6 @@ python3 run.py --workers 4 --port 8080 --socket-port 9099
 python3 run.py --no-lock
 ```
 
----
-
-## 6. Scénario de Démonstration pour la Soutenance
-
-Pour maximiser les points du critère **C. Présentation (6 points)**, suivez ce plan de démonstration en 4 scènes :
-
-### Scène 1 : Canaux d'Ingestion Concurrents (TCP, UDP, Dossier)
-1. Ouvrez le tableau de bord sur `http://127.0.0.1:8080`.
-2. Dans un second terminal, lancez le script de test des 3 canaux :
-   ```bash
-   python3 test_channels.py
-   ```
-3. **À commenter au jury :** Observez l'arrivée des documents par UDP, TCP (avec ACK) et Dossier surveillé, traités en parallèle par les workers multiprocessing.
-
-### Scène 2 : La Race Condition en direct (Multithreading & Verrous)
-1. Dans l'onglet **Laboratoire**, cliquez sur **"Verrou : ACTIF"** pour passer en **"Verrou : DÉSACTIVÉ"**.
-2. Cliquez sur **"Injecter 50 écritures concurrentes"**.
-3. **À commenter au jury :** L'encadré **"Écart mesuré (mises à jour perdues)"** passe en rouge et affiche un nombre significatif de mises à jour perdues. Expliquez l'opération `Read-Modify-Write` non atomique en Python.
-4. Réactivez le verrou et réinjectez : l'écart reste à 0 (en vert), prouvant la rigueur de `threading.RLock`.
-
-### Scène 3 : Panne brutale et résurrection automatique (Multiprocessing & Superviseur)
-1. Dans l'onglet **Workers**, cliquez sur le bouton **"Tuer"** (Crash test) d'un worker.
-2. **À commenter au jury :** Le worker reçoit un `SIGKILL`. En moins de 500 ms (`SUPERVISOR_CHECK_INTERVAL`), le superviseur détecte l'exitcode négatif, instancie un nouveau processus avec un nouveau PID, et le journal affiche `WORKER_RESURRECTED`. Aucun document n'est perdu.
-
-### Scène 4 : Ingestion par surveillance de dossier (Folder Watcher)
-1. Dans un terminal, créez un fichier texte dans le dossier d'ingestion :
-   ```bash
-   echo "Facture urgente fournisseur informatique pour GED" > data/incoming/facture_scanner.txt
-   ```
-2. **À commenter au jury :** Le thread `FolderWatcher` intercepte le fichier, l'injecte dans le pipeline, et le déplace dans `data/processed/`. Tapez "facture" dans la barre de recherche du dashboard pour le retrouver instantanément indexé.
-
----
-
-
-
 
 
 ---
