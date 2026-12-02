@@ -9,7 +9,7 @@ from typing import Any, Dict, List
 logger = logging.getLogger("DocuFlow.EventBus")
 
 
-class AsyncEventBus:
+class EventBus:
     """Conserve l'historique des événements récents de façon thread-safe."""
 
     def __init__(self, history_size: int = 60) -> None:

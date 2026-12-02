@@ -8,7 +8,7 @@ from docuflow.ingestion.folder_watcher import FolderWatcher
 from docuflow.ingestion.tcp_server import ThreadedSocketServer
 from docuflow.ingestion.udp_server import ThreadedUDPServer
 from docuflow.models import Document, DocumentStatus, ProcessingResult, SystemMetrics, WorkerState
-from docuflow.notifications.event_bus import AsyncEventBus
+from docuflow.notifications.event_bus import EventBus
 from docuflow.pipeline.supervisor import ProcessSupervisor
 from docuflow.storage.audit_logger import AsyncAuditLogger
 from docuflow.storage.index import ThreadSafeDocumentIndex
@@ -35,7 +35,7 @@ class DocuFlowOrchestrator:
         self._recent_completions = []
 
         # Les modules
-        self.event_bus = AsyncEventBus(history_size=60)
+        self.event_bus = EventBus(history_size=60)
         self.index = ThreadSafeDocumentIndex(use_lock=self.config.USE_INDEX_LOCK)
         self.audit_logger = AsyncAuditLogger(self.config.LOGS_DIR / "audit.log")
         self.supervisor = ProcessSupervisor(

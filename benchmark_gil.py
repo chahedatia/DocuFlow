@@ -124,7 +124,7 @@ def main() -> None:
     print("     (Global Interpreter Lock) sérialise l'exécution du bytecode CPU sur un seul cœur.")
     print(f"  2. Le multiprocessing offre un gain massif ({speedup_procs:.2f}x) car chaque worker")
     print("     possède son propre interpréteur Python et s'exécute sur un cœur physique indépendant.")
-    print("  3. Conclusion DocuFlow : Nous réservons les Threads et Asyncio aux I/O (Sockets, Web),")
+    print("  3. Conclusion DocuFlow : Nous réservons les Threads aux I/O (Sockets, Web),")
     print("     et confions tout le pipeline de calcul CPU au Multiprocessing avec Superviseur.\n")
 
 

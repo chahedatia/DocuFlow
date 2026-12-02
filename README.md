@@ -6,8 +6,8 @@
 [![Tests Passing](https://img.shields.io/badge/tests-passing-brightgreen.svg)](#validation-et-tests)
 
 > **Projet de Programmation Concurrente Avancée en Python**  
-> Illustre et compare sur un cas d'usage industriel réel (**GED & Pipeline IA**) les 4 paradigmes majeurs de concurrence en Python :
-> **Multithreading**, **Multiprocessing**, **Asyncio** et **Sockets TCP Réseau**.
+> Illustre et compare sur un cas d'usage industriel réel (**GED & Pipeline IA**) les paradigmes majeurs de concurrence en Python :
+> **Multithreading**, **Multiprocessing** et **Sockets TCP/UDP Réseau**.
 
 ---
 
@@ -32,7 +32,7 @@ Le traitement traditionnel (séquentiel ou mono-processus) engendre des goulots 
 - **Saturation CPU** lors de l'extraction OCR, du hachage cryptographique et de l'analyse lexicale.
 - **Indisponibilité totale** lorsqu'un document corrompu fait planter un worker.
 
-**DocuFlow** résout cette équation en séparant strictement les tâches **I/O-bound** (déléguées à des threads et à des coroutines asyncio) et les tâches **CPU-bound** (déléguées à un pool de processus supervisés sous multiprocessing pour contourner le GIL).
+**DocuFlow** résout cette équation en séparant strictement les tâches **I/O-bound** (déléguées à des threads dédiés pour le réseau TCP/UDP, les fichiers et le web) et les tâches **CPU-bound** (déléguées à un pool de processus supervisés sous multiprocessing pour contourner le GIL).
 
 ---
 
@@ -40,16 +40,12 @@ Le traitement traditionnel (séquentiel ou mono-processus) engendre des goulots 
 
 ```
                        [ Sources d'Entrée ]
-             ┌─────────────────┴─────────────────┐
-             │                                   │
-      [ Client Asyncio ]               [ Folder Watcher ]
-   (500 docs / burst I/O)             (Thread I/O Disque)
-             │                                   │
-             ▼                                   │
-   [ Socket Server TCP ]                         │
-  (Thread Pool multi-clients)                    │
-             │                                   │
-             └─────────────────┬─────────────────┘
+             ┌──────────────────┼──────────────────┐
+             │                  │                  │
+      [ Serveur TCP ]    [ Serveur UDP ]   [ Folder Watcher ]
+   (Thread par client)   (Datagrammes)     (Thread I/O Disque)
+             │                  │                  │
+             └──────────────────┼──────────────────┘
                                │
                       ingest_document()
                                │
@@ -73,13 +69,13 @@ Le traitement traditionnel (séquentiel ou mono-processus) engendre des goulots 
         ┌──────────────────────┴──────────────────────┐
         ▼                                             ▼
  [ ThreadSafe Index ]                        [ Async Audit Logger ]
- (threading.RLock)                          (File queue.Queue + Thread disque)
-  • Registre documents                       • Écritures ordonnées sans latence
+ (threading.RLock)                          (threading.Lock sur disque)
+  • Registre documents                       • Écritures JSON Lines protégées
   • Mode Démo Race Condition
         │
         ▼
- [ Serveur Dashboard & SSE ] ◄────────── [ Async Event Bus ]
- (http.server.ThreadingHTTPServer)       (Pont Thread-Safe call_soon_threadsafe)
+ [ Serveur Dashboard & SSE ] ◄────────── [ Event Bus ]
+ (http.server.ThreadingHTTPServer)       (Historique Thread-Safe)
 ```
 
 ---
@@ -92,36 +88,33 @@ Ce tableau synthétise les critères d'évaluation **B.2 (Cohérence avec le but
 |---|---|---|---|
 | **Multiprocessing** | `docuflow.pipeline.worker`<br>`docuflow.pipeline.supervisor` | Pipeline de calcul lourd (OCR matriciel, SHA-256, NLP) | **CPU-bound** : Le GIL Python (Global Interpreter Lock) limite le multithreading à 1 seul cœur CPU. Les processus OS séparés permettent un vrai parallélisme multi-cœur physique. |
 | **Supervision de Processus** | `docuflow.pipeline.supervisor` | Surveillance de l'intégrité, heartbeat, détection de crash | **Résilience & Isolation** : Un crash brutal (`SIGKILL`, segfault ou bug mémoire) d'un worker est confiné à son processus. Le superviseur le réanime en < 0.5s sans perte de données. |
-| **Multithreading (Réseau)** | `docuflow.ingestion.socket_server` | Serveur d'ingestion TCP multithreadé | **I/O-bound** : L'attente de paquets réseau relâche le GIL en Python. Un pool de threads permet d'accueillir simultanément plusieurs clients/scanners sans bloquer. |
+| **Multithreading (Réseau)** | `docuflow.ingestion.tcp_server`<br>`docuflow.ingestion.udp_server` | Serveurs d'ingestion TCP & UDP multithreadés | **I/O-bound** : L'attente de paquets réseau relâche le GIL en Python. Un pool de threads permet d'accueillir simultanément plusieurs clients/scanners sans bloquer. |
 | **Multithreading (Fichiers)** | `docuflow.ingestion.folder_watcher` | Surveillance de répertoire d'arrivée | **I/O-bound** : Un thread d'arrière-plan surveille `data/incoming/` sans geler le reste de l'application. |
 | **Verrous & Synchronisation** | `docuflow.storage.index` | Index inversé et registre documentaire | **Mémoire partagée** : Protège les dictionnaires contre les accès concurrents simultanés via `threading.RLock`. |
 | **Démonstration Race Condition** | `docuflow.storage.index`<br>(Option `use_lock=False`) | Commutateur pédagogique pour la soutenance | **Mise en évidence** : Démontre la perte de mises à jour (*Lost Updates*) en direct lorsque le verrou est levé lors d'accès simultanés. |
-| **Producteur-Consommateur** | `docuflow.storage.audit_logger` | Journalisation d'audit sur disque | **Découplage I/O** : Les écritures disque lentes sont confiées à un thread d'audit via `queue.Queue`, garantissant un flux ordonné et non bloquant. |
-| **Asyncio (Haute Concurrence)** | `docuflow.ingestion.async_client` | Client d'injection burst (500+ documents) | **I/O Réseau ultra-léger** : Une boucle d'événements unique multiplexe 500 connexions concurrentes sans l'empreinte mémoire ni l'overhead de 500 threads système. |
-| **Asyncio & SSE (Streaming)** | `docuflow.notifications.event_bus`<br>`docuflow.dashboard.server` | Diffusion temps réel vers le navigateur | **Pont Réactif** : Utilise `loop.call_soon_threadsafe()` pour relier les événements générés par les threads/processus au flux SSE web. |
-| **Sockets TCP Bruts** | `docuflow.ingestion.socket_server` | Protocole réseau avec trames (4 octets + JSON) | **Inter-opérabilité** : Réception universelle depuis n'importe quel langage/client sans dépendance tierce. |
+| **Journalisation Sécurisée** | `docuflow.storage.audit_logger` | Journalisation d'audit sur disque | **Exclusion Mutuelle** : Protège l'écriture JSON Lines sur disque avec `threading.Lock`, garantissant un fichier intègre sans corruption. |
+| **Streaming SSE** | `docuflow.notifications.event_bus`<br>`docuflow.captureflow_ui.server` | Diffusion temps réel vers le navigateur | **Flux Réactif** : Chaque client SSE possède sa `queue.Queue` alimentée de manière thread-safe lors des événements du pipeline. |
+| **Sockets TCP/UDP Bruts** | `docuflow.ingestion.tcp_server`<br>`docuflow.ingestion.udp_server` | Protocole réseau JSON brut | **Inter-opérabilité** : Réception universelle depuis n'importe quel langage/client sans dépendance tierce. |
 
 ---
 
 ## 4. Démonstrateur Interactif & Dashboard
 
-DocuFlow intègre une **interface Web moderne** (`http://127.0.0.1:8080`) servie par la bibliothèque standard Python :
-
-![DocuFlow Dashboard](docuflow/dashboard/static/index.html)
+DocuFlow intègre une **interface Web moderne** (`http://127.0.0.1:8080`, fichier `docuflow/captureflow_ui/static/index.html`) servie par la bibliothèque standard Python :
 
 ### Fonctionnalités Clés du Tableau de Bord :
 1. **🎮 Bouton Démo "Verrou d'Index" (Race Condition)** :
    - Bascule instantanément l'index en mode verrouillé ou sans verrou.
-   - En mode sans verrou, le compteur d'écart met en évidence les **Lost Updates** en temps réel.
+   - En mode sans verrou, l'injection de 50 écritures concurrentes met en évidence les **Lost Updates** en temps réel.
 2. **💥 Bouton Démo "Panne Forcée" (Crash Test)** :
-   - Envoie un signal `SIGKILL` au Worker #0.
+   - Envoie un signal `SIGKILL` au Worker depuis l'onglet **Workers**.
    - Le superviseur détecte la mort du processus et affiche immédiatement sa **résurrection** avec un nouveau PID et son compteur de redémarrages incrémenté.
-3. **🚀 Injection Documentaire Asynchrone** :
-   - Permet d'injecter des lots de 20 ou 100 documents, ou un lot contenant un document empoisonné.
+3. **🚀 Mise en attente (`STAGED`) & OCR par lot** :
+   - Permet de déposer plusieurs documents en zone d'attente sans solliciter les workers, puis de déclencher le traitement parallèle en un clic avec **`🚀 Lancer OCR batch`**.
 4. **📊 Télémétrie en Direct** :
    - État des workers (`IDLE`, `BUSY`, `CRASHED`, `RESTARTING`), débit temps réel en docs/seconde, file d'attente IPC.
-5. **🔍 Moteur de Recherche Plein-Texte** :
-   - Interroge l'index inversé multi-threadé (`ThreadSafeDocumentIndex`) par mot-clé (ex: `facture`, `contrat`, `tva`).
+5. **🔍 Moteur de Recherche** :
+   - Filtre les documents indexés par nom de fichier ou nom de client (`ThreadSafeDocumentIndex`).
 
 ---
 
@@ -157,23 +150,23 @@ python3 run.py --no-lock
 
 Pour maximiser les points du critère **C. Présentation (6 points)**, suivez ce plan de démonstration en 4 scènes :
 
-### Scène 1 : Déluge de documents & Débit Asynchrone (Asyncio + Sockets)
+### Scène 1 : Canaux d'Ingestion Concurrents (TCP, UDP, Dossier)
 1. Ouvrez le tableau de bord sur `http://127.0.0.1:8080`.
-2. Dans un second terminal, lancez le client asynchrone haute performance :
+2. Dans un second terminal, lancez le script de test des 3 canaux :
    ```bash
-   python3 -m docuflow.ingestion.async_client --count 100 --concurrency 50
+   python3 test_channels.py
    ```
-3. **À commenter au jury :** Observez le débit (~150-250 docs/sec). Un seul thread Python avec `asyncio` orchestre 50 sockets concurrentes et transmet les documents sans bloquer le serveur.
+3. **À commenter au jury :** Observez l'arrivée des documents par UDP, TCP (avec ACK) et Dossier surveillé, traités en parallèle par les workers multiprocessing.
 
 ### Scène 2 : La Race Condition en direct (Multithreading & Verrous)
-1. Cliquez sur le bouton **"Verrou : ACTIF"** pour passer en **"Verrou : DÉSACTIVÉ"**.
-2. Injectez un lot de 100 documents (`+100 docs`).
-3. **À commenter au jury :** L'encadré **"Écart Race Condition"** passe en rouge et affiche un nombre significatif de mises à jour perdues (ex: 28 pertes). Expliquez l'opération `Read-Modify-Write` non atomique en Python.
-4. Réactivez le verrou et réinjectez : l'écart reste à 0, prouvant la rigueur de `threading.RLock`.
+1. Dans l'onglet **Laboratoire**, cliquez sur **"Verrou : ACTIF"** pour passer en **"Verrou : DÉSACTIVÉ"**.
+2. Cliquez sur **"Injecter 50 écritures concurrentes"**.
+3. **À commenter au jury :** L'encadré **"Écart mesuré (mises à jour perdues)"** passe en rouge et affiche un nombre significatif de mises à jour perdues. Expliquez l'opération `Read-Modify-Write` non atomique en Python.
+4. Réactivez le verrou et réinjectez : l'écart reste à 0 (en vert), prouvant la rigueur de `threading.RLock`.
 
 ### Scène 3 : Panne brutale et résurrection automatique (Multiprocessing & Superviseur)
-1. Cliquez sur le bouton **"💥 Tuer Worker #0 (Crash test)"**.
-2. **À commenter au jury :** Le worker #0 reçoit un `SIGKILL`. En moins de 300 ms, le superviseur détecte l'exitcode négatif, instancie un nouveau processus avec un nouveau PID, et le journal affiche `[WORKER_RESURRECTED]`. Aucun document n'est perdu.
+1. Dans l'onglet **Workers**, cliquez sur le bouton **"Tuer"** (Crash test) d'un worker.
+2. **À commenter au jury :** Le worker reçoit un `SIGKILL`. En moins de 500 ms (`SUPERVISOR_CHECK_INTERVAL`), le superviseur détecte l'exitcode négatif, instancie un nouveau processus avec un nouveau PID, et le journal affiche `WORKER_RESURRECTED`. Aucun document n'est perdu.
 
 ### Scène 4 : Ingestion par surveillance de dossier (Folder Watcher)
 1. Dans un terminal, créez un fichier texte dans le dossier d'ingestion :
@@ -218,7 +211,7 @@ python3 -m unittest discover tests
 ```
 
 ### Détail des tests :
-- `test_race_condition.py` : Preuve formelle de l'absence de perte avec verrou (800/800) et de l'apparition de pertes sans verrou (~50/800).
+- `test_race_condition.py` : Preuve formelle de l'absence de perte avec verrou (800/800) et de l'apparition de pertes sans verrou (~750/800).
 - `test_fault_tolerance.py` : Tue un worker en plein vol et vérifie sa résurrection immédiate par le superviseur ainsi que la poursuite du traitement.
 - `test_concurrency.py` : Valide la chaîne d'ingestion complète (surveillance de dossier et sockets TCP).
 
@@ -226,8 +219,8 @@ python3 -m unittest discover tests
 
 ## 9. Foire Aux Questions (Soutenance)
 
-### Q1 : Pourquoi ne pas avoir tout codé en `asyncio` ?
-> *Réponse :* `asyncio` repose sur du multitâche coopératif au sein d'un thread unique. Si nous avions exécuté l'OCR et le hachage dans une coroutine `async`, la boucle d'événements aurait été complètement gelée, bloquant toutes les autres connexions réseau. `asyncio` est optimal pour l'I/O réseau (Web, SSE, sockets), mais inefficace pour les calculs lourds CPU.
+### Q1 : Pourquoi avoir séparé l'I/O (Threads) et le CPU (Multiprocessing) ?
+> *Réponse :* En Python, le GIL bloque l'exécution parallèle du bytecode sur plusieurs cœurs avec des threads, mais il est relâché pendant les opérations I/O (sockets, disque, réseau). On utilise donc des threads pour l'I/O et la mémoire partagée (`ThreadSafeDocumentIndex`), et des processus indépendants (`multiprocessing`) pour les calculs CPU lourds (OCR, hachage SHA-256).
 
 ### Q2 : Qu'est-ce que le GIL et pourquoi impacte-t-il les threads en Python ?
 > *Réponse :* Le **Global Interpreter Lock** est un mutex qui garantit qu'un seul thread exécute du bytecode Python à un instant $t$ pour protéger la gestion mémoire interne (compteur de références). Pour les opérations I/O (sockets, sommeil, disque), le GIL est relâché. Pour le calcul CPU, il bride le multithreading à la puissance d'un seul cœur.
@@ -236,12 +229,12 @@ python3 -m unittest discover tests
 > *Réponse :* 
 > 1. Nous utilisons `threading.RLock` (verrou réentrant), évitant qu'un thread ne s'auto-bloque lorsqu'une méthode protégée en appelle une autre.
 > 2. Les verrous ne sont jamais imbriqués (une seule ressource verrouillée à la fois).
-> 3. Toutes les attentes sur files IPC utilisent des timeouts (`queue.get(timeout=...)`), empêchant tout blocage indéfini.
+> 3. Les boucles sur files IPC utilisent des vérifications non bloquantes (`empty()` + pause) afin d'éviter tout blocage indéfini lors de l'arrêt.
 > 4. Chaque worker possède sa propre file d'entrée IPC isolée, éliminant tout blocage de sémaphore en cas de crash brutal d'un processus.
 
 ---
 
 ## 👥 Auteur & Projet
 - **Projet :** DocuFlow - Laboratoire de Programmation Concurrente
-- **Cadre :** Évaluation académique de programmation concurrente (Multithreading, Multiprocessing, Asyncio, Sockets)
+- **Cadre :** Évaluation académique de programmation concurrente (Multithreading, Multiprocessing, Sockets)
 - **Licence :** MIT

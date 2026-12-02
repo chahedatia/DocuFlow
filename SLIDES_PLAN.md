@@ -24,7 +24,7 @@
 
 ### Slide 1 : Titre & Introduction
 - **Titre :** DocuFlow : Plateforme Concurrente de Traitement et d'Ingestion Documentaire
-- **Sous-titre :** Multithreading, Multiprocessing, Asyncio et Sockets appliqués à la GED et aux pipelines IA
+- **Sous-titre :** Multithreading, Multiprocessing et Sockets appliqués à la GED et aux pipelines IA
 - **Éléments visuels :**
   - Schéma miniature des 4 technologies réunies.
 - **Ce qu'il faut dire à l'oral :**
@@ -54,7 +54,7 @@
   - **Ingestion hétérogène :** Sockets TCP multithreadées pour scanners distants + Thread watcher de dossiers locaux.
   - **Pipeline de calcul :** Pool de processus indépendants (`multiprocessing`), supervisés par un composant d'orchestration résilient.
   - **Stockage partagé :** Index inversé thread-safe protégé par `threading.RLock`.
-  - **Diffusion temps réel :** Événements asynchrones via Server-Sent Events (SSE) et client de charge `asyncio`.
+  - **Diffusion temps réel :** Streaming continu via Server-Sent Events (SSE) et files thread-safe (`queue.Queue`).
 - **Ce qu'il faut dire à l'oral :**
   > *« Plutôt qu'un script monolithique, DocuFlow est découpé en modules spécialisés. Le cœur du système repose sur une règle fondamentale : séparer strictement l'I/O (réseau, disque) du calcul intensif (CPU), chacun étant confié à l'outil de concurrence le plus adapté. »*
 
@@ -69,11 +69,11 @@
 | **OCR, Hachage, NLP** | `multiprocessing` | **CPU-bound** : Le GIL Python bride les threads à 1 seul cœur. Seul `multiprocessing` offre un vrai parallélisme multi-cœur physique. |
 | **Ingestion réseau** | `socket` + `threads` | **I/O-bound** : Les sockets libèrent le GIL en attente réseau. Les threads permettent de servir plusieurs clients sans latence. |
 | **Index partagé** | `threading.RLock` | **Mémoire partagée** : Nécessité d'accès concurrent rapide en lecture/écriture avec protection contre les *Lost Updates*. |
-| **Diffusion Web & Charge** | `asyncio` | **I/O haute concurrence** : Multiplexage de centaines de flux dans une seule boucle d'événements sans surcharge mémoire d'OS threads. |
+| **Diffusion Web (SSE)** | `ThreadingHTTPServer` + `queue.Queue` | **I/O multi-threadé** : Chaque client connecté reçoit les événements en temps réel via sa propre file thread-safe sans bloquer les workers. |
 | **Résilience Système** | `ProcessSupervisor` | **Isolation** : Un crash de worker est isolé dans son processus et réanimé en < 0.5s sans impacter les autres. |
 
 - **Ce qu'il faut dire à l'oral :**
-  > *« C'est ici que se joue la cohérence de notre solution. Nous n'avons pas choisi ces technologies au hasard. Nous avons choisi le multiprocessing là où le GIL est un obstacle bloquant, les threads là où la mémoire partagée et les I/O se justifient, et asyncio là où la légèreté des coroutines surpasse les threads. »*
+  > *« C'est ici que se joue la cohérence de notre solution. Nous n'avons pas choisi ces technologies au hasard. Nous avons choisi le multiprocessing là où le GIL est un obstacle bloquant, et les threads là où la mémoire partagée et les I/O réseau/disque se justifient. »*
 
 ---
 
@@ -89,14 +89,13 @@
 
 ---
 
-### Slide 6 : Démonstration Interactive en 5 Scènes (Critère A - Originalité)
+### Slide 6 : Démonstration Interactive en 4 Scènes (Critère A - Originalité)
 - **Titre :** Démonstration en Direct
 - **Plan d'action sur l'écran :**
   1. **Scène 1 : Parallélisme Réel (OCR Batch)** : Importation groupée de 7 documents locaux dans la zone de staging ➔ Déclenchement simultané de l'OCR ➔ Tous les workers passent en `BUSY` en même temps (division du temps de calcul par le nombre de cœurs).
   2. **Scène 2 : Canaux Réseau Hétérogènes** : Exécution de `test_channels.py` ➔ Arrivée simultanée d'un ticket UDP (sans état, badge orange), d'une facture TCP (Veilleur/Exécutants multithread avec ACK, badge violet), et d'un contrat par `FolderWatcher` (détection disque et archivage, badge bleu).
   3. **Scène 3 : Résilience & Superviseur Self-Healing** : Crash provoqué du Worker #0 (`SIGKILL`) ➔ Détection par le superviseur, libération des ressources (`join()`), réallocation d'une file saine et résurrection avec nouveau PID et compteur `Restarts: 1`.
   4. **Scène 4 : La Race Condition Révélée** : Désactivation du verrou (`threading.RLock`) ➔ Injection de 50 écritures concurrentes dans l'index ➔ Affichage en direct des ~45 *Lost Updates* (mises à jour perdues en rouge). Réactivation du verrou ➔ 0 perte (vert).
-  5. **Scène 5 : Déluge Asynchrone** : Injection de charge haute cadence via `async_client.py` (`asyncio`) ➔ Démonstration du multiplexage I/O sur un seul thread OS sans saturation mémoire.
 
 ---
 
@@ -104,7 +103,7 @@
 - **Titre :** Bilan, Limites et Évolutions Futures
 - **Points clés :**
   - **Points forts de l'implémentation :**
-    - Couverture complète des 3 piliers de concurrence (Multiprocessing, Multithreading, Asyncio).
+    - Couverture complète des piliers de concurrence (Multiprocessing, Multithreading, Sockets TCP/UDP).
     - Moteur OCR hybride : support de Tesseract OCR réel (`pytesseract` / Pillow) avec détection automatique du binaire système et fallback d'analyse (hachage SHA-256 et NLP).
   - **Limites actuelles :**
     - Traitement sur machine unique (mémoire partagée et IPC local).
@@ -131,9 +130,9 @@
 > *« Nous avons appliqué 4 principes stricts :*  
 > 1. *Verrous réentrants (`RLock`) pour éviter l'auto-blocage.*  
 > 2. *Pas de verrouillage imbriqué : aucun thread ne tente d'acquérir un verrou B tout en détenant un verrou A.*  
-> 3. *Timeouts systématiques sur toutes les files IPC (`get(timeout=0.2)`).*  
+> 3. *Vérifications non bloquantes sur les files IPC (`empty()` + pause de `0.2s`), évitant tout blocage lors de l'arrêt.*  
 > 4. *Files d'entrée IPC isolées par worker, ce qui évite qu'un crash de processus ne laisse un sémaphore de file verrouillé pour les autres.* »
 
-### Q4 : « Quelle est la différence concrète entre Asyncio et le Multithreading ? »
+### Q4 : « Pourquoi utiliser des files `queue.Queue` plutôt que du partage brut entre threads ? »
 > **Réponse attendue :**  
-> *« Le multithreading utilise des threads gérés par le système d'exploitation avec un ordonnancement préemptif (l'OS bascule entre les threads arbitrairement, ce qui crée les race conditions). Asyncio utilise un ordonnancement coopératif au sein d'un seul thread : les basculements d'exécution ne surviennent qu'aux points explicites marqués par `await`. Pour l'I/O réseau avec des milliers de connexions simultanées, asyncio est beaucoup plus léger en mémoire et n'induit aucun coût de changement de contexte OS. »*
+> *« `queue.Queue` intègre nativement ses propres verrous et variables de condition, ce qui permet une communication thread-safe fiable (pattern Producteur-Consommateur) vers chaque client SSE connecté sans risque de corruption ni d'attente active. »*

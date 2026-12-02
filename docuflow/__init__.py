@@ -3,7 +3,7 @@
 # ----------------------------------------------------------------------
 """DocuFlow: Plateforme Concurrente de Traitement et d'Ingestion Documentaire.
 
-Couvre Multithreading, Multiprocessing, Asyncio et Sockets réseau.
+Couvre Multithreading, Multiprocessing et Sockets réseau.
 """
 
 __version__ = "1.0.0"

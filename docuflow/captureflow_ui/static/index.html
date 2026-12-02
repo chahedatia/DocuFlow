@@ -318,12 +318,12 @@
                 </div>
             </section>
 
-            <!-- VUE : CANAUX (Sockets, Watcher, Asyncio) -->
+            <!-- VUE : CANAUX (Sockets TCP/UDP, Watcher) -->
             <section id="view-channels" class="tab-view">
                 <div class="view-header">
                     <div>
                         <h1 class="view-title">Canaux d'Ingestion</h1>
-                        <p class="view-subtitle">Points d'entrée réseau, système de fichiers et asynchrone</p>
+                        <p class="view-subtitle">Points d'entrée réseau (TCP/UDP) et système de fichiers</p>
                     </div>
                 </div>
 
@@ -346,11 +346,11 @@
                     </div>
                     <div class="channel-card">
                         <div class="channel-card-header">
-                            <span class="badge-channel channel-udp">Asyncio</span>
+                            <span class="badge-channel channel-udp">UDP</span>
                             <span class="badge-status status-active">Actif</span>
                         </div>
-                        <h3>Client Asynchrone</h3>
-                        <p>Injection burst haute cadence via Event Loop multiplexant des centaines de sockets.</p>
+                        <h3>Serveur Sockets UDP</h3>
+                        <p>Datagrammes sans connexion (fire-and-forget) sur <code>127.0.0.1:9098</code> pour les tickets et flux rapides.</p>
                     </div>
                 </div>
             </section>

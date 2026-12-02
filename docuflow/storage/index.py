@@ -114,7 +114,7 @@ class ThreadSafeDocumentIndex:
                 if not doc:
                     continue
                 searchable = _clean(
-                    f"{doc.filename} {doc.client_name or ''} {doc.doc_type or ''} {doc.channel or ''}"
+                    f"{doc.filename} {doc.client_name or ''} {doc.channel or ''}"
                 )
                 if all(tok in searchable for tok in tokens):
                     liste.append(doc)

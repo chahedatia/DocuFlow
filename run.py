@@ -30,7 +30,7 @@ BANNER = r"""
  |____/ \___/ \___|\__,_|_|   |_|\___/ \_/\_/  
  ==============================================
   Laboratoire Concurrent de GED & Pipeline IA  
-  Multiprocessing • Multithreading • Asyncio • Sockets
+  Multiprocessing • Multithreading • Sockets
  ==============================================
 """
 
@@ -91,7 +91,7 @@ def main() -> None:
     print(f"  🔒 Verrou d'index      : {'ACTIF (Sécurisé)' if cfg.USE_INDEX_LOCK else 'DÉSACTIVÉ (Race Condition Démo)'}")
     print("------------------------------------------------------------------")
     print("Commandes utiles depuis un autre terminal :")
-    print("  • Injection Asyncio : python3 -m docuflow.ingestion.async_client --count 100")
+    print("  • Test des 3 canaux : python3 test_channels.py")
     print("  • Benchmark GIL     : python3 benchmark_gil.py")
     print("  • Tests unitaires   : python3 -m unittest discover tests")
     print("------------------------------------------------------------------")
