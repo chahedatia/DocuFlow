@@ -17,10 +17,6 @@
 3. [Tableau des Choix Techniques (Notion ➔ Justification)](#3-tableau-des-choix-techniques)
 4. [Démonstrateur Interactif & Dashboard](#4-démonstrateur-interactif--dashboard)
 5. [Installation et Démarrage Rapide](#5-installation-et-démarrage-rapide)
-6. [Scénario de Démonstration pour la Soutenance (4 Scènes)](#6-scénario-de-démonstration-pour-la-soutenance)
-7. [Benchmark du GIL Python](#7-benchmark-du-gil-python)
-8. [Suite de Tests Unitaires & Intégration](#8-suite-de-tests-unitaires--intégration)
-9. [Foire Aux Questions (Préparation aux Questions du Jury)](#9-foire-aux-questions-soutenance)
 
 ---
 
