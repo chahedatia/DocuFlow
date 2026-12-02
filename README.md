@@ -177,60 +177,9 @@ Pour maximiser les points du critère **C. Présentation (6 points)**, suivez ce
 
 ---
 
-## 7. Benchmark du GIL Python
 
-Le script `benchmark_gil.py` compare rigoureusement 3 modes d'exécution sur une même charge CPU-bound (segmentation matricielle OCR et hachage SHA-256) :
 
-```bash
-python3 benchmark_gil.py
-```
 
-### Résultats types obtenus sur machine 8 cœurs :
-```
-============================================================================
-Mode               | Workers  | Temps (s)  | Speedup   | Impact du GIL / Explication
-----------------------------------------------------------------------------
-Séquentiel         | 1        | 0.353      | 1.00x     | Référence (mono-cœur)
-Multithreading     | 4        | 0.348      | 1.01x     | BLOQUÉ par le GIL (pas de gain)
-Multiprocessing    | 4        | 0.201      | 1.76x     | VRAI PARALLÉLISME (1.8x plus rapide)
-============================================================================
-```
-
-> **Argumentation pour l'enseignante :**  
-> Le multithreading n'apporte aucun gain sur les calculs CPU car le GIL sérialise le bytecode sur un seul cœur.  
-> Seul le multiprocessing offre une accélération linéaire en répartissant le travail sur les cœurs physiques.
-
----
-
-## 8. Suite de Tests Unitaires & Intégration
-
-La suite de tests automatisés valide l'absence de bugs de concurrence :
-
-```bash
-python3 -m unittest discover tests
-```
-
-### Détail des tests :
-- `test_race_condition.py` : Preuve formelle de l'absence de perte avec verrou (800/800) et de l'apparition de pertes sans verrou (~750/800).
-- `test_fault_tolerance.py` : Tue un worker en plein vol et vérifie sa résurrection immédiate par le superviseur ainsi que la poursuite du traitement.
-- `test_concurrency.py` : Valide la chaîne d'ingestion complète (surveillance de dossier et sockets TCP).
-
----
-
-## 9. Foire Aux Questions (Soutenance)
-
-### Q1 : Pourquoi avoir séparé l'I/O (Threads) et le CPU (Multiprocessing) ?
-> *Réponse :* En Python, le GIL bloque l'exécution parallèle du bytecode sur plusieurs cœurs avec des threads, mais il est relâché pendant les opérations I/O (sockets, disque, réseau). On utilise donc des threads pour l'I/O et la mémoire partagée (`ThreadSafeDocumentIndex`), et des processus indépendants (`multiprocessing`) pour les calculs CPU lourds (OCR, hachage SHA-256).
-
-### Q2 : Qu'est-ce que le GIL et pourquoi impacte-t-il les threads en Python ?
-> *Réponse :* Le **Global Interpreter Lock** est un mutex qui garantit qu'un seul thread exécute du bytecode Python à un instant $t$ pour protéger la gestion mémoire interne (compteur de références). Pour les opérations I/O (sockets, sommeil, disque), le GIL est relâché. Pour le calcul CPU, il bride le multithreading à la puissance d'un seul cœur.
-
-### Q3 : Comment avez-vous évité les interblocages (Deadlocks) ?
-> *Réponse :* 
-> 1. Nous utilisons `threading.RLock` (verrou réentrant), évitant qu'un thread ne s'auto-bloque lorsqu'une méthode protégée en appelle une autre.
-> 2. Les verrous ne sont jamais imbriqués (une seule ressource verrouillée à la fois).
-> 3. Les boucles sur files IPC utilisent des vérifications non bloquantes (`empty()` + pause) afin d'éviter tout blocage indéfini lors de l'arrêt.
-> 4. Chaque worker possède sa propre file d'entrée IPC isolée, éliminant tout blocage de sémaphore en cas de crash brutal d'un processus.
 
 ---
 
